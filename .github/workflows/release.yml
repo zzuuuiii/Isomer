@@ -1,0 +1,139 @@
+# Builds Isomer with the current converters (FFmpeg, Ghostscript, pngquant, libwebp), tests it and publishes a release.
+# - On the 1st of each month: only if a converter has a new version. The release is then "<version>.<n>".
+# - By hand (Actions > Release > Run workflow): builds the version in App/Info.plist; publishes if "publish" is ticked.
+# Runs on macOS 15, so the bundled converters work on macOS 15 and later.
+name: Release
+
+on:
+  schedule:
+    - cron: "0 5 1 * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release
+        type: boolean
+        default: false
+      notes:
+        description: Release notes
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build folder
+        run: echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+
+      - name: Xcode 26 (for the app icon)
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+
+      - name: Converters
+        run: brew update --quiet && brew install ffmpeg ghostscript pngquant webp
+
+      - name: Build
+        run: ./build.sh --no-install
+
+      - name: Version and notes
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          app = os.path.join(os.environ["BUILD_DIR"], "Isomer.app")
+          text = open(os.path.join(app, "Contents/Resources/Licenses/Overview.txt")).read()
+          now = dict(re.findall(r"^(\S+) (\S+)\n  License:", text, re.M))
+          open("Converters.txt", "w").write("".join(f"{k} {v}\n" for k, v in sorted(now.items())))
+          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "App/Info.plist"],
+                                capture_output=True, text=True).stdout.strip()
+          num = lambda v: [int(x) for x in v.split(".")]
+          r = subprocess.run(["gh", "release", "view", "--json", "tagName"], capture_output=True, text=True)
+          last = json.loads(r.stdout)["tagName"].lstrip("v") if r.returncode == 0 else None
+          before = {}
+          if last and subprocess.run(["gh", "release", "download", "v" + last, "-p", "Converters.txt", "-D", "previous"]).returncode == 0:
+              before = dict(l.split() for l in open("previous/Converters.txt") if l.strip())
+          changed = [f"{k} {before[k]} → {v}" if k in before else f"{k} {v}" for k, v in sorted(now.items()) if before.get(k) != v]
+          notes = os.environ.get("NOTES", "")
+          if last is None or num(base) > num(last)[:len(num(base))]:
+              version, go = base, True            # a version that hasn't been released yet
+          elif before and not changed:
+              version, go = last, False           # nothing new
+          else:
+              parts = num(last)
+              n = parts[len(num(base))] + 1 if num(last)[:len(num(base))] == num(base) and len(parts) > len(num(base)) else 1
+              version, go = f"{base}.{n}", True
+              main = [c for c in changed if c.split()[0] in ("ffmpeg", "ghostscript", "pngquant", "webp")]
+              notes = "Updated the built-in converters" + (": " + ", ".join(main or changed[:6]) if before else "") + "."
+          if not notes: notes = f"Isomer {version}"
+          notes += "\n\nFirst launch: System Settings → Privacy & Security → Open Anyway. Coming from an older version, just replace the app in Applications."
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"version={version}\ngo={'true' if go else 'false'}\n")
+          open("notes.md", "w").write(notes)
+          print("version", version, "release", go, "changed", changed)
+          PY
+
+      - name: Build this version
+        if: steps.plan.outputs.go == 'true'
+        run: |
+          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" App/Info.plist
+          ./build.sh --no-install
+
+      - name: Test
+        if: steps.plan.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          APP="$BUILD_DIR/Isomer.app"; RUN="$APP/Contents/MacOS/Isomer"; FF="$APP/Contents/Helpers/bin/ffmpeg"
+          # the converters must run on macOS 15
+          for f in "$APP"/Contents/Helpers/bin/* "$APP"/Contents/Helpers/lib/*; do
+            os=$(otool -l "$f" | awk '/minos/ {print $2; exit}')
+            [ -z "$os" ] || [ "${os%%.*}" -le 15 ] || { echo "$f needs macOS $os"; exit 1; }
+          done
+          T="$RUNNER_TEMP/test"; mkdir -p "$T"; cd "$T"
+          "$FF" -v error -f lavfi -i testsrc2=size=640x360:rate=30:duration=2 -f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac film.mp4
+          "$FF" -v error -i film.mp4 -vn ton.wav
+          "$FF" -v error -i film.mp4 -frames:v 1 bild.png
+          "$RUN" --run "img.custom:fmt=webp;size=" bild.png
+          "$RUN" --run "img.custom:fmt=jpg;size=" bild.png
+          "$RUN" --run "img.custom:fmt=same;size=;small=1" bild.png
+          "$RUN" --run img.pdf bild.png
+          "$RUN" --run pdf.compress2 bild.pdf || true      # may say "already well compressed"
+          "$RUN" --run pdf.jpg bild.pdf
+          "$RUN" --run "vid.custom:fmt=same;size=480;small=1" film.mp4
+          "$RUN" --run "vid.custom:fmt=webm;size=" film.mp4
+          "$RUN" --run "aud.custom:fmt=mp3" ton.wav
+          ls -la
+          for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
+          ls | grep -q "film (480p" || { echo "missing: smaller video"; exit 1; }
+
+      - name: Source archive
+        if: steps.plan.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          python3 source-archive.py "$BUILD_DIR/Isomer.app" "$RUNNER_TEMP"
+          want=$(wc -l < Converters.txt | tr -d ' ')
+          have=$(unzip -Z1 "$RUNNER_TEMP/Isomer-Source.zip" | awk -F/ 'NF>=2 && $2!="" {print $2}' | sort -u | wc -l | tr -d ' ')
+          echo "packages: $want, in archive: $have"
+          [ "$want" = "$have" ]
+
+      - name: Keep the build
+        if: steps.plan.outputs.go == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Isomer-${{ steps.plan.outputs.version }}
+          path: ${{ runner.temp }}/build/Isomer.dmg
+          retention-days: 7
+
+      - name: Publish
+        if: steps.plan.outputs.go == 'true' && env.PUBLISH == 'true'
+        run: |
+          gh release create "v${{ steps.plan.outputs.version }}" "$BUILD_DIR/Isomer.dmg" "$RUNNER_TEMP/Isomer-Source.zip" Converters.txt \
+            --title "Isomer ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$GITHUB_SHA"

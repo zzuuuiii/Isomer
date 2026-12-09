@@ -21,6 +21,8 @@ final class ProgressPanel: NSObject {
                         styleMask: [.titled, .miniaturizable, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.title = L("Umwandeln", "Convert")
+        panel.titlebarAppearsTransparent = true
+        panel.titlebarSeparatorStyle = .none
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
@@ -33,6 +35,7 @@ final class ProgressPanel: NSObject {
         title.lineBreakMode = .byTruncatingMiddle
         bar.frame = NSRect(x: 62, y: 21, width: 309, height: 20)
         bar.style = .bar
+        bar.setAccessibilityLabel(L("Fortschritt", "Progress"))
         bar.controlSize = .regular
         bar.minValue = 0
         bar.maxValue = 1
@@ -128,7 +131,11 @@ enum Thumbnail {
         req.iconMode = true
         QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { rep, _ in
             guard let img = rep?.nsImage else { return }
-            DispatchQueue.main.async { cache[key] = img; done(img) }
+            DispatchQueue.main.async {
+                if cache.count > 300 { cache.removeAll() }   // the app window can stay open for days
+                cache[key] = img
+                done(img)
+            }
         }
     }
 

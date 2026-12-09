@@ -2,6 +2,7 @@ import Cocoa
 import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
+import Vision
 
 struct Fail: LocalizedError {
     let text: String
@@ -271,12 +272,13 @@ final class Converter {
 
     private let imageTypes: [String: String] = [
         "jpg": "public.jpeg", "png": "public.png", "heic": "public.heic", "avif": "public.avif",
-        "tiff": "public.tiff", "gif": "com.compuserve.gif", "bmp": "com.microsoft.bmp",
+        "tiff": "public.tiff", "gif": "com.compuserve.gif", "bmp": "com.microsoft.bmp", "ico": "com.microsoft.ico",
     ]
     private let lossyQuality: [String: Double] = ["jpg": 0.9, "heic": 0.82, "avif": 0.8]
 
     func source(_ url: URL) throws -> CGImageSource {
         if Kinds.norm(url) == "svg" { return try svgSource(url) }
+        if ["eps", "ai"].contains(Kinds.norm(url)) { return try postScriptSource(url) }
         guard let s = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(s) > 0 else { throw Fail(L("Bild lässt sich nicht lesen", "Can’t read the image")) }
         return s
@@ -305,6 +307,30 @@ final class Converter {
         }
         guard let s = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(s) > 0 else { throw fail }
         return s
+    }
+
+    /// EPS and Illustrator files drawn by Ghostscript (Preview can no longer open EPS): first page, 300 dpi, transparent
+    func postScriptSource(_ url: URL) throws -> CGImageSource {
+        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? fm.removeItem(at: tmp) }
+        try run("gs", ["-sDEVICE=pngalpha", "-r300", "-dEPSCrop", "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
+                       "-dFirstPage=1", "-dLastPage=1", "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER",
+                       "-sOutputFile=" + tmp.path.replacingOccurrences(of: "%", with: "%%"), url.path])
+        guard let data = try? Data(contentsOf: tmp), let s = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(s) > 0
+        else { throw Fail(L("\(url.lastPathComponent) lässt sich nicht lesen", "Can’t read \(url.lastPathComponent)")) }
+        return s
+    }
+
+    /// ICO holds at most 256 × 256: scaled down if needed and centered on a transparent square
+    func iconImage(_ img: CGImage) -> CGImage {
+        let side = min(256, max(img.width, img.height))
+        let k = Double(side) / Double(max(img.width, img.height))
+        let w = Double(img.width) * k, h = Double(img.height) * k
+        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return img }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: (Double(side) - w) / 2, y: (Double(side) - h) / 2, width: w, height: h))
+        return ctx.makeImage() ?? img
     }
 
     func pixelSize(_ s: CGImageSource) -> (Int, Int) {
@@ -371,7 +397,7 @@ final class Converter {
         var p = props
         if let q = quality ?? lossyQuality[ext] { p[kCGImageDestinationLossyCompressionQuality] = q }
         if ext == "tiff" { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFCompression: 5] } // LZW
-        CGImageDestinationAddImage(dest, ext == "jpg" ? flattened(img) : img, p as CFDictionary)
+        CGImageDestinationAddImage(dest, ext == "jpg" ? flattened(img) : ext == "ico" ? iconImage(img) : img, p as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
     }
 
@@ -394,9 +420,11 @@ final class Converter {
         let writable = Set(imageTypes.keys).union(["webp"])
 
         switch op {
-        case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp":
+        case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp", "ico":
             try produce(dir, baseName(file), op) { out in
-                if op == "webp" {
+                if op == "ico" {
+                    try write(try oriented(s), to: out, ext: "ico", quality: nil)
+                } else if op == "webp" {
                     let img = try oriented(s)
                     try writeWebP(img, to: out, quality: nil, lossless: ["png", "gif", "bmp", "tiff"].contains(ext))
                 } else if op == "jpg", try hasAlpha(oriented(s, maxPixel: 64)) {
@@ -410,6 +438,13 @@ final class Converter {
                     CGImageDestinationAddImageFromSource(dest, s, 0, p as CFDictionary)
                     guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
                 }
+            }
+
+        case "pdf" where ["eps", "ai"].contains(ext):
+            // stays vector
+            try produce(dir, baseName(file), "pdf") { out in
+                try run("gs", ["-sDEVICE=pdfwrite", "-dEPSCrop", "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER",
+                               "-sOutputFile=" + out.path.replacingOccurrences(of: "%", with: "%%"), file.path])
             }
 
         case "pdf":
@@ -506,6 +541,7 @@ final class Converter {
         let ext = Kinds.norm(file)
         let fmt = o["fmt"].flatMap { $0 == "same" ? nil : $0 } ?? ext
         if fmt == "mp4" { return try gifVideo(file) }
+        if fmt == "ico" { return try image("ico", file) }   // always at most 256 px, nothing to resize or compress
         let size = o["size"] ?? ""
         let small = o["small"] == "1", strip = o["strip"] == "1"
         let changes = fmt != ext
@@ -640,8 +676,9 @@ final class Converter {
 
         case "txt":
             let doc = try openPDF(file)
-            let text = doc.string ?? ""
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw Fail(L("Das PDF enthält keinen Text (vermutlich gescannt).", "The PDF contains no text (probably scanned).")) }
+            var text = doc.string ?? ""
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = try recognizedText(doc) }   // scanned
+            if cancelled { return }
             try produce(dir, baseName(file), "txt") { out in try text.write(to: out, atomically: false, encoding: .utf8) }
 
         case "docx":
@@ -653,7 +690,13 @@ final class Converter {
                     all.append(a)
                 }
             }
-            if all.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw Fail(L("Das PDF enthält keinen Text (vermutlich gescannt).", "The PDF contains no text (probably scanned).")) }
+            if all.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // scanned: recognized text as plain paragraphs
+                all.setAttributedString(NSAttributedString(string: try recognizedText(doc), attributes: [
+                    .font: NSFont(name: "Helvetica Neue", size: 11) ?? NSFont.systemFont(ofSize: 11),
+                ]))
+                if cancelled { return }
+            }
             try produce(dir, baseName(file), "docx") { out in
                 let data = try all.data(from: NSRange(location: 0, length: all.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
                 try data.write(to: out)
@@ -691,6 +734,15 @@ final class Converter {
                 try save(indices.compactMap { doc.page(at: $0) }, to: out)
             }
 
+        case "rotateR", "rotateL":
+            let doc = try openPDF(file)
+            for i in 0..<doc.pageCount {
+                if let p = doc.page(at: i) { p.rotation = (p.rotation + (op == "rotateR" ? 90 : 270)) % 360 }
+            }
+            try produce(dir, baseName(file, L("gedreht", "rotated")), "pdf") { out in
+                guard doc.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+            }
+
         case "compress", "compress2":
             let strong = op == "compress2"
             let res = strong ? "100" : "150"
@@ -711,6 +763,28 @@ final class Converter {
         default:
             throw Fail(L("Unbekannte PDF-Aktion \(op)", "Unknown PDF action \(op)"))
         }
+    }
+
+    /// Text of a scanned PDF, read page by page with the system's text recognition
+    func recognizedText(_ doc: PDFDocument) throws -> String {
+        var pages: [String] = []
+        let n = doc.pageCount
+        for i in 0..<n {
+            if cancelled { return "" }
+            progress(Double(i) / Double(max(n, 1)))
+            guard let page = doc.page(at: i) else { continue }
+            let text: String = try autoreleasepool {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+                request.automaticallyDetectsLanguage = true
+                try VNImageRequestHandler(cgImage: try render(page, dpi: 200)).perform([request])
+                return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            }
+            if !text.isEmpty { pages.append(text) }
+        }
+        if pages.isEmpty { throw Fail(L("Im PDF wurde kein Text gefunden.", "No text was found in the PDF.")) }
+        return pages.joined(separator: "\n\n")
     }
 
     func render(_ page: PDFPage, dpi: Double) throws -> CGImage {

@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         converter.shutdown()
+        try? FileManager.default.removeItem(at: Incoming.folder)
     }
 
     // MARK: Ways in
@@ -180,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.servicesMenu = services.submenu
         _ = submenu("Isomer", [
             item(L("Über Isomer", "About Isomer"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
-            managedByLattice ? nil : mine(L("Nach Updates suchen …", "Check for Updates…"), #selector(checkForUpdates(_:))),
+            managedByLattice ? nil : mine(L("Nach Updates suchen", "Check for Updates"), #selector(checkForUpdates(_:))),
             .separator(),
             mine(L("Fenster im Vordergrund halten", "Keep Window in Front"), #selector(toggleSetting(_:)), tag: 1),
             mine(L("Letzte Auswahl merken", "Remember Last Choice"), #selector(toggleSetting(_:)), tag: 2),
@@ -195,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .separator(),
             item(L("Isomer beenden", "Quit Isomer"), #selector(NSApplication.terminate(_:)), "q"),
         ])
-        let open = item(L("Öffnen …", "Open…"), #selector(openDocument(_:)), "o")
+        let open = item(L("Öffnen", "Open"), #selector(openDocument(_:)), "o")
         open.target = self
         _ = submenu(L("Ablage", "File"), [open, .separator(), item(L("Schließen", "Close"), #selector(NSWindow.performClose(_:)), "w")])
         _ = submenu(L("Bearbeiten", "Edit"), [

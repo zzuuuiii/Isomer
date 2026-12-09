@@ -25,14 +25,16 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Folder picked on "Convert" when "Ask Where to Save" is on
     private(set) var outputDir: URL?
 
-    /// Why the selection can't be converted: short title (one line in the app window) and an explanation, nil if everything fits
-    static func problem(_ urls: [URL]) -> (title: String, detail: String)? {
+    /// Why the selection can't be converted: short title, an explanation for alerts and a one-line hint for the app window,
+    /// nil if everything fits
+    static func problem(_ urls: [URL]) -> (title: String, detail: String, hint: String)? {
         let what = L("Isomer wandelt Bilder, Videos, Audio, PDFs, Dokumente und E-Books um.",
                      "Isomer converts images, videos, audio, PDFs, documents, and e-books.")
         let folders = urls.filter { $0.hasDirectoryPath && !((try? $0.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false) }
         if !folders.isEmpty {
             return (L("Ordner lassen sich nicht umwandeln", "Folders can’t be converted"),
-                    L("Zum Packen gibt es im Finder „Komprimieren“.", "To zip them, use “Compress” in Finder."))
+                    L("Zum Packen gibt es im Finder „Komprimieren“.", "To zip them, use “Compress” in Finder."),
+                    L("Lege die Dateien aus dem Ordner ab", "Drop the files inside instead"))
         }
         let unknown = urls.filter { Kinds.kind($0) == .other }
         if !unknown.isEmpty {
@@ -44,12 +46,13 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 title = unknown.count == 1 ? L("Dieses Format wird nicht unterstützt", "This format isn’t supported")
                                            : L("Diese Formate werden nicht unterstützt", "These formats aren’t supported")
             }
-            return (title, what)
+            return (title, what, L("Möglich sind Bilder, Videos, Audio, PDFs und Dokumente", "Images, videos, audio, PDFs and documents work"))
         }
         if mode(for: Set(urls.map(Kinds.kind))) == nil {
-            return (L("Äpfel und Birnen", "Apples and Oranges"),
+            return (L("Eine Dateiart nach der anderen", "One Kind at a Time"),
                     L("Diese Dateien lassen sich nicht zusammen umwandeln. Wähle Dateien einer Art aus: Bilder, Videos und Audio, PDFs oder Dokumente.",
-                      "These files can’t be converted together. Select files of one kind: images, video and audio, PDFs, or documents."))
+                      "These files can’t be converted together. Select files of one kind: images, video and audio, PDFs, or documents."),
+                    L("Diese Dateien lassen sich nicht zusammen umwandeln", "These files can’t be converted together"))
         }
         return nil
     }
@@ -109,10 +112,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             let l = NSTextField(labelWithString: label)
             l.alignment = .right
             labels.append(l)
+            // VoiceOver reads "Format, JPEG" instead of only the value
+            view.setAccessibilityLabel(label.trimmingCharacters(in: CharacterSet(charactersIn: ":")))
             return grid.addRow(with: [l, view])
         }
         func check(_ title: String) -> NSButton {
-            let b = NSButton(checkboxWithTitle: title, target: self, action: #selector(changed))
+            let b = KeyButton(checkboxWithTitle: title, target: self, action: #selector(changed))
             b.setContentHuggingPriority(.defaultLow, for: .horizontal)
             _ = grid.addRow(with: [NSGridCell.emptyContentView, b])
             return b
@@ -121,12 +126,13 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         switch mode {
         case .image:
             // SVG can only be read, so there is no "Unchanged"
-            var list = (exts.contains("svg") ? [] : [unchanged(), ("-", "")]) + targets([("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF")])
+            let readOnly = !exts.isDisjoint(with: Kinds.readOnly)
+            var list = (readOnly ? [] : [unchanged(), ("-", "")]) + targets([("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", "ICO")])
             list += [("-", ""), ("pdf", multi ? L("PDF (je Bild eine)", "PDF (one per image)") : "PDF")]
             // animated GIFs are usually wanted as a video
             if exts == ["gif"] { list.append(("mp4", L("Video (MP4)", "Video (MP4)"))) }
             if multi { list.append(("merge", L("PDF (alle in einer)", "PDF (all in one)"))) }
-            main = popup(list, fallback: single == "jpg" || exts.contains("svg") ? "png" : "jpg")
+            main = popup(list, fallback: single == "jpg" || readOnly ? "png" : "jpg")
             _ = row("Format:", main)
             let s = popup([("", "Original"), ("-", ""), ("max3840", "4K"), ("max1920", "Full HD"), ("max1280", "1280 px"),
                            ("max640", "640 px"), ("-", ""), ("scale50", L("Halb so groß", "Half size")), ("scale25", L("Ein Viertel", "Quarter size"))], remember: false)
@@ -134,6 +140,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             _ = row(L("Größe:", "Size:"), s)
             small = check(L("Dateigröße verringern", "Reduce file size"))
             strip = check(L("Ort und Kameradaten entfernen", "Remove location and camera data"))
+            strip?.toolTip = L("Entfernt Aufnahmeort, Kamera und Datum aus der Datei", "Removes where, when and with which camera it was taken")
 
         case .video:
             let list = [unchanged(), ("-", "")] + targets([("mp4", "MP4"), ("mov", "MOV"), ("mkv", "MKV"), ("webm", "WebM"), ("gif", "GIF")])
@@ -162,7 +169,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .pdf:
             var list: [(String, String)] = [("compress", L("Verkleinern", "Make smaller")), ("compress2", L("Stark verkleinern", "Make much smaller")), ("-", ""),
                                             ("split", L("Seiten einzeln speichern", "Save pages separately")), ("halves", L("In zwei Hälften teilen", "Split into two halves")),
-                                            ("pick", L("Seiten auswählen", "Choose pages"))]
+                                            ("pick", L("Seiten auswählen", "Choose pages")), ("-", ""),
+                                            ("rotateR", L("Nach rechts drehen", "Rotate right")), ("rotateL", L("Nach links drehen", "Rotate left"))]
             if multi { list.append(("merge", L("Zusammenfügen", "Merge"))) }
             list += [("-", ""), ("jpg", L("In JPEG umwandeln", "Convert to JPEG")), ("png", L("In PNG umwandeln", "Convert to PNG")),
                      ("docx", L("In Word umwandeln", "Convert to Word")), ("txt", L("In Text umwandeln", "Convert to Text"))]
@@ -185,13 +193,14 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         }
         grid.column(at: 0).xPlacement = .trailing
         grid.column(at: 1).xPlacement = .fill
-        grid.column(at: 0).width = labels.map { ceil($0.intrinsicContentSize.width) }.max() ?? 0
+        // popups start where the file name above starts (icon 48 + spacing 12 = label column + column spacing)
+        grid.column(at: 0).width = max(52, labels.map { ceil($0.intrinsicContentSize.width) }.max() ?? 0)
         grid.rowAlignment = .firstBaseline
 
         // Buttons
-        let cancel = NSButton(title: L("Abbrechen", "Cancel"), target: self, action: #selector(cancelPressed))
+        let cancel = ActionButton(L("Abbrechen", "Cancel"), self, #selector(cancelPressed))
         cancel.keyEquivalent = "\u{1b}"
-        ok = NSButton(title: L("Umwandeln", "Convert"), target: self, action: #selector(okPressed))
+        ok = ActionButton(L("Umwandeln", "Convert"), self, #selector(okPressed))
         ok.keyEquivalent = "\r"
         let buttons = NSStackView()
         buttons.addView(cancel, in: .trailing)
@@ -203,8 +212,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         stack = NSStackView(views: [header(), grid, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 18
-        stack.setCustomSpacing(22, after: grid)
+        stack.spacing = 20
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         stack.widthAnchor.constraint(equalToConstant: 400).isActive = true
         grid.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
@@ -212,8 +220,11 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
         if !adopted {
             window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.autorecalculatesKeyViewLoop = true
             window.level = Settings.windowLevel
             window.backgroundColor = Settings.windowBackground
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.title = multi ? L("\(files.count) Dateien umwandeln", "Convert \(files.count) Files") : L("Umwandeln", "Convert")
             window.contentView = stack
             window.isReleasedWhenClosed = false
@@ -277,7 +288,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     private func popup(_ items: [(String, String)], fallback: String? = nil, remember: Bool = true) -> NSPopUpButton {
-        let p = NSPopUpButton(frame: .zero, pullsDown: false)
+        let p = KeyPopUp(frame: .zero, pullsDown: false)
         p.menu?.autoenablesItems = false
         for (id, title) in items {
             switch id {
@@ -310,7 +321,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         let m = id(main)
         switch mode {
         case .image:
-            let pdf = m == "pdf" || m == "merge" || m == "mp4"
+            let pdf = m == "pdf" || m == "merge" || m == "mp4" || m == "ico"   // formats without size and compression choices
             for c in [size as NSControl?, small, strip] { c?.isEnabled = !pdf }
             ok.isEnabled = pdf || m != "same" || !id(size).isEmpty || on(small) || on(strip)
         case .video:
@@ -456,6 +467,30 @@ final class FileHeader: NSStackView {
     var title: String { get { titleLabel.stringValue } set { titleLabel.stringValue = newValue } }
     var subtitle: String { get { subtitleLabel.stringValue } set { subtitleLabel.stringValue = newValue } }
 
+    /// Finished files that can be dragged from here into Finder or another app
+    var dragFiles: [URL] = [] { didSet { toolTip = dragFiles.isEmpty ? nil : L("Zum Weitergeben in eine andere App ziehen", "Drag into another app") } }
+    private var dragStart: NSPoint?
+
+    override func mouseDown(with event: NSEvent) {
+        if dragFiles.isEmpty { return super.mouseDown(with: event) }
+        dragStart = event.locationInWindow
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart else { return super.mouseDragged(with: event) }
+        let now = event.locationInWindow
+        guard hypot(now.x - start.x, now.y - start.y) > 3 else { return }
+        dragStart = nil
+        let p = convert(now, from: nil)
+        let items = dragFiles.prefix(50).enumerated().map { i, url -> NSDraggingItem in
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let o = CGFloat(min(i, 3)) * 4
+            item.setDraggingFrame(NSRect(x: p.x - 16 + o, y: p.y - 16 - o, width: 32, height: 32), contents: NSWorkspace.shared.icon(forFile: url.path))
+            return item
+        }
+        beginDraggingSession(with: Array(items), event: event, source: self)
+    }
+
     init(files: [URL], title: String, subtitle: String) {
         super.init(frame: .zero)
         let icon: NSView = files.count > 1 ? StackIcon(files: files) : {
@@ -552,4 +587,19 @@ final class StackIcon: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+}
+
+extension FileHeader: NSDraggingSource {
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+}
+
+// Reachable with Tab even when "Keyboard navigation" is off in System Settings, so the windows work without a mouse
+final class KeyPopUp: NSPopUpButton {
+    override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+    override var acceptsFirstResponder: Bool { isEnabled }
+}
+
+final class KeyButton: NSButton {
+    override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+    override var acceptsFirstResponder: Bool { isEnabled }
 }

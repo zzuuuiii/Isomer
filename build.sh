@@ -10,16 +10,23 @@ B="${BUILD_DIR:-$HOME/Library/Caches/Isomer.noindex}"   # .noindex: keeps the bu
 APP="$B/$NAME.app"
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -module-name Isomer \
+swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer \
   Shared/Kinds.swift App/Convert.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift App/Progress.swift App/AppDelegate.swift App/main.swift -o "$APP/Contents/MacOS/$NAME"
 cp App/Info.plist "$APP/Contents/Info.plist"
 cp -R App/de.lproj App/en.lproj "$APP/Contents/Resources/"   # German or English, following the system language
-# Icon with light and dark appearance (Icon Composer). Compile it under the app name:
-# actool caches icons by name, otherwise another app's icon can end up in the bundle.
-cp -R App/Symbol.icon "$B/$NAME.icon"
-xcrun actool "$B/$NAME.icon" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 14.0 \
-  --app-icon "$NAME" --output-partial-info-plist "$B/icon.plist" >/dev/null
-/usr/libexec/PlistBuddy -c "Merge $B/icon.plist" "$APP/Contents/Info.plist" >/dev/null
+# Icon with light and dark appearance (Icon Composer). Compiling it needs macOS 26 or later, so the compiled icon
+# is kept in App/Icon and used as it is on older systems (the release build runs on macOS 15).
+# Compiled under the app name: actool caches icons by name, otherwise another app's icon can end up in the bundle.
+if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
+  cp -R App/Symbol.icon "$B/$NAME.icon"
+  xcrun actool "$B/$NAME.icon" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 15.0 \
+    --app-icon "$NAME" --output-partial-info-plist "$B/icon.plist" >/dev/null
+  mkdir -p App/Icon
+  for f in Assets.car "$NAME.icns"; do cmp -s "$APP/Contents/Resources/$f" "App/Icon/$f" || cp "$APP/Contents/Resources/$f" "App/Icon/$f"; done
+else
+  cp App/Icon/Assets.car "App/Icon/$NAME.icns" "$APP/Contents/Resources/"
+fi
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string $NAME" -c "Add :CFBundleIconName string $NAME" "$APP/Contents/Info.plist" >/dev/null
 python3 bundle-helpers.py "$APP"
 codesign -f -s - "$APP"
 echo "built: $APP ($(du -sh "$APP" | cut -f1))"
