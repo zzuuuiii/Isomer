@@ -32,22 +32,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Shortcut.install()
         converter.progress = { [weak self] p in DispatchQueue.main.async { self?.show(progress: p) } }
         converter.askPages = { [weak self] file, count in self?.askPages(file, count) }
+        converter.askPassword = { [weak self] file, new in self?.askPassword(file, new: new) }
+        // ⌘U opens the window from Finder and closes it again
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  e.charactersIgnoringModifiers?.lowercased() == "u" else { return e }
+            if let d = self.dialogs.first(where: \.isKey) { d.cancel(); return nil }
+            if self.appWindow?.cancelOptions() == true { return nil }
+            return e
+        }
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--run"), args.count > i + 2 {
             cli = true
             enqueue(Job(action: args[i + 1], files: args[(i + 2)...].map { URL(fileURLWithPath: $0).absoluteURL }))
             return
         }
+        Updater.idle = { [unowned self] in
+            dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && IntentRunner.active == 0 && ![.options, .working].contains(appWindow?.page)
+        }
+        // also when only used through right-click; an update found then is offered once nothing is open
+        if !managedByLattice { Updater.checkIfDue() }
         // Double-click: window right away. Launched for the service or for files: they arrive in a moment;
         // if nothing comes, the window appears anyway.
         let plainLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? false
         if plainLaunch && !gotJob {
             openWindow()
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
-                if !gotJob && appWindow == nil { openWindow() }
+            // Shortcuts and Spotlight also launch the app this way: their actions run without a window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
+                if !gotJob && !IntentRunner.used && appWindow == nil { openWindow() }
             }
         }
     }
@@ -87,6 +103,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var dialogs: [ConvertDialog] = []
 
     func pick(_ urls: [URL]) {
+        // the same files again (⌘U pressed twice in Finder): close their window instead of opening a second one
+        let chosen = Set(urls.map(\.standardizedFileURL))
+        if loading.contains(chosen) { return }   // its window is about to appear
+        if let open = dialogs.first(where: { !$0.isClosing && Set($0.files.map(\.standardizedFileURL)) == chosen }) {
+            if open.isShowing { open.cancel() } else { open.bringToFront() }   // covered by other windows: bring it back
+            return
+        }
+        // the app window is open and free: the files go there instead of into a window of their own
+        if let w = appWindow, w.window.isVisible, !w.window.isMiniaturized, w.page != .working {
+            w.open(urls)
+            return
+        }
         if let problem = ConvertDialog.problem(urls) {
             notice(problem.title, problem.detail)
             if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty { finish() }
@@ -95,15 +123,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // preview loaded first, so the header is complete when the window appears and doesn't change right after
         let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         pending += 1
+        loading.append(chosen)
         Thumbnail.prefetch(urls.count > 1 ? Array(sorted.prefix(3)) : urls, size: urls.count > 1 ? 34 : 44) { [weak self] in
             guard let self else { return }
             self.pending -= 1
+            if let i = self.loading.firstIndex(of: chosen) { self.loading.remove(at: i) }
             self.openDialog(urls)
         }
     }
 
     /// Right-click windows still loading their preview
     private var pending = 0
+    /// Their files, so ⌘U pressed twice quickly doesn't open the same window twice
+    private var loading: [Set<URL>] = []
 
     private func openDialog(_ urls: [URL]) {
         var made: ConvertDialog?
@@ -316,13 +348,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    /// A Shortcuts or Spotlight action is done: quit like after a right-click, unless something else is open
+    func intentFinished() {
+        gotJob = true
+        if IntentRunner.active == 0, dialogs.isEmpty, pending == 0, !busy, queue.isEmpty, appWindow == nil { finish() }
+    }
+
     func finish() {
         progressPanel.hide { [self] in
             if cli { exit(0) }
+            Updater.offerWaiting()
             quitTimer?.invalidate()
             quitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
                 // only quit when no window is open and nothing is running
-                guard let self, self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty, self.appWindow == nil else { return }
+                guard let self, self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty, self.appWindow == nil,
+                      IntentRunner.active == 0 else { return }
                 NSApp.terminate(nil)
             }
         }
@@ -357,23 +397,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// „„Film.mov“ wird umgewandelt.“ / “Converting “Film.mov”…”
     func title(_ job: Job) -> String {
         let a = job.action
-        enum Kind { case merge, split, shrink, convert }
+        enum Kind { case merge, split, shrink, convert, pack, unpack, protect, unlock }
         var kind = Kind.convert
-        if a == "any.merge" { kind = .merge }
+        if a == "any.merge" || a == "mix.mergepdf" { kind = .merge }
+        else if a.hasPrefix("arc.pack:") { kind = .pack }
+        else if a == "arc.unpack" { kind = .unpack }
         else if ["pdf.split", "pdf.halves"].contains(a) || a.hasPrefix("pdf.pick") { kind = .split }
         else if a.hasPrefix("pdf.compress") { kind = .shrink }
+        else if a == "pdf.lock" { kind = .protect }
+        else if a == "pdf.unlock" { kind = .unlock }
         else if a.contains("custom:") {
-            let changesFormat = a.range(of: "fmt=same", options: .literal) == nil
+            let fmt = a.range(of: "fmt=[a-z0-9]+", options: .regularExpression).map { String(a[$0].dropFirst(4)) } ?? "same"
+            let changesFormat = fmt != "same" && job.files.contains { Kinds.norm($0) != fmt }
             let shrinks = a.contains("small=1") || a.range(of: "size=[^;]", options: .regularExpression) != nil
             if !changesFormat && shrinks { kind = .shrink }
         }
         let one = job.files.count == 1
         let name = job.files[0].lastPathComponent
         if german {
-            let verb = switch kind { case .merge: "zusammengefügt"; case .split: "aufgeteilt"; case .shrink: "verkleinert"; case .convert: "umgewandelt" }
+            let verb = switch kind { case .merge: "zusammengefügt"; case .split: "aufgeteilt"; case .shrink: "verkleinert"; case .convert: "umgewandelt"; case .pack: "gepackt"; case .unpack: "entpackt"; case .protect: "geschützt"; case .unlock: "entsperrt" }
             return one ? "„\(name)“ wird \(verb)." : "\(job.files.count) Dateien werden \(verb)."
         }
-        let verb = switch kind { case .merge: "Merging"; case .split: "Splitting"; case .shrink: "Compressing"; case .convert: "Converting" }
+        let verb = switch kind { case .merge: "Merging"; case .split: "Splitting"; case .shrink: "Compressing"; case .convert: "Converting"; case .pack: "Archiving"; case .unpack: "Unpacking"; case .protect: "Protecting"; case .unlock: "Unlocking" }
         return one ? "\(verb) “\(name)”…" : "\(verb) \(job.files.count) files…"
     }
 
@@ -391,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         a.alertStyle = .informational
         a.messageText = title
         a.informativeText = detail
-        a.runModal()
+        closable(a)
     }
 
     func report(_ text: String, isError: Bool) {
@@ -401,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         a.alertStyle = isError ? .warning : .informational
         a.messageText = isError ? L("Umwandeln hat nicht geklappt", "Couldn’t convert") : L("Nichts zu tun", "Nothing to do")
         a.informativeText = text
-        a.runModal()
+        closable(a)
     }
 
     func askPages(_ file: URL, _ count: Int) -> String? {
@@ -418,11 +463,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             a.addButton(withTitle: L("Speichern", "Save"))
             a.addButton(withTitle: L("Abbrechen", "Cancel"))
             a.window.initialFirstResponder = field
-            if a.runModal() == .alertFirstButtonReturn {
+            if closable(a, cancel: .alertSecondButtonReturn) == .alertFirstButtonReturn {
                 let t = field.stringValue.trimmingCharacters(in: .whitespaces)
                 if !t.isEmpty { answer = t }
             }
         }
         return answer
+    }
+
+    /// Shows the alert; Escape and ⌘U close it like the window it came from (`cancel`: the answer they give)
+    @discardableResult
+    func closable(_ a: NSAlert, cancel: NSApplication.ModalResponse = .alertFirstButtonReturn) -> NSApplication.ModalResponse {
+        if a.buttons.isEmpty { a.addButton(withTitle: "OK") }
+        if a.buttons.count > 1 { a.buttons[1].keyEquivalent = "\u{1b}" }
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let escape = e.keyCode == 53 && mods.isEmpty
+            let commandU = mods == .command && e.charactersIgnoringModifiers?.lowercased() == "u"
+            guard escape || commandU, NSApp.modalWindow == a.window else { return e }
+            NSApp.stopModal(withCode: cancel)
+            return nil
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        return a.runModal()
+    }
+
+    /// Password of a protected PDF, or a new one (typed twice) to protect it with
+    func askPassword(_ file: URL, new: Bool) -> String? {
+        if cli { return ProcessInfo.processInfo.environment["UMW_PASSWORD"] }
+        var answer: String?
+        DispatchQueue.main.sync {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = new ? L("Passwort für die PDF", "Password for the PDF") : L("„\(file.lastPathComponent)“ ist geschützt", "“\(file.lastPathComponent)” is protected")
+            a.informativeText = new ? L("Ohne dieses Passwort lässt sich die PDF nicht mehr öffnen.", "The PDF can’t be opened without this password.")
+                                    : L("Gib das Passwort ein, mit dem sich die PDF öffnen lässt.", "Enter the password that opens the PDF.")
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.placeholderString = L("Passwort", "Password")
+            let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            again.placeholderString = L("Wiederholen", "Verify")
+            if new {
+                let stack = NSStackView(views: [field, again])
+                stack.orientation = .vertical
+                stack.spacing = 8
+                stack.frame = NSRect(x: 0, y: 0, width: 240, height: 56)
+                field.nextKeyView = again
+                a.accessoryView = stack
+            } else {
+                a.accessoryView = field
+            }
+            let save = a.addButton(withTitle: new ? L("Schützen", "Protect") : L("Öffnen", "Open"))
+            a.addButton(withTitle: L("Abbrechen", "Cancel"))
+            a.window.initialFirstResponder = field
+            // only with a password, and both fields the same
+            let check = { save.isEnabled = !field.stringValue.isEmpty && (!new || field.stringValue == again.stringValue) }
+            check()
+            let watch = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: nil, queue: nil) { _ in check() }
+            defer { NotificationCenter.default.removeObserver(watch) }
+            if closable(a, cancel: .alertSecondButtonReturn) == .alertFirstButtonReturn, !field.stringValue.isEmpty { answer = field.stringValue }
+        }
+        return answer
+    }
+}
+
+/// The ⌘U shortcut for "Convert". macOS doesn't switch on the shortcut an app suggests for its service,
+/// so it is entered as if set in System Settings → Keyboard → Keyboard Shortcuts → Services, once.
+/// A shortcut the user changed or removed there stays as it is.
+enum Shortcut {
+    static let entry = "com.zzuuuiii.isomer - Convert - convertFiles"
+
+    static func install() {
+        let done = "kuerzelEingetragen"
+        guard !UserDefaults.standard.bool(forKey: done) else { return }
+        UserDefaults.standard.set(true, forKey: done)
+        guard let pbs = UserDefaults(suiteName: "pbs") else { return }
+        var status = pbs.dictionary(forKey: "NSServicesStatus") ?? [:]
+        guard status[entry] == nil else { return }
+        status[entry] = ["key_equivalent": "@u", "enabled_context_menu": true, "enabled_services_menu": true]
+        pbs.set(status, forKey: "NSServicesStatus")
+        pbs.synchronize()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/System/Library/CoreServices/pbs")
+        p.arguments = ["-update"]
+        try? p.run()
     }
 }

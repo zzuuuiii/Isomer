@@ -1,0 +1,33 @@
+/* Actions for Shortcuts and Spotlight */
+"Convert Files" = "Dateien umwandeln";
+"Converts images, videos, audio, PDFs and documents into another format. The new files are saved next to the originals." = "Wandelt Bilder, Videos, Audio, PDFs und Dokumente in ein anderes Format um. Die neuen Dateien landen neben den Originalen.";
+"Files" = "Dateien";
+"Format" = "Format";
+"Convert ${files} to ${format}" = "${files} in ${format} umwandeln";
+"Text" = "Text";
+
+"Make Files Smaller" = "Dateien verkleinern";
+"Make Smaller" = "Verkleinern";
+"Makes images, videos, audio and PDFs smaller while keeping their format." = "Verkleinert Bilder, Videos, Audio und PDFs, das Format bleibt gleich.";
+"Make ${files} smaller" = "${files} verkleinern";
+
+"Combine into One PDF" = "Zu einer PDF zusammenfügen";
+"Combine into PDF" = "Zu PDF zusammenfügen";
+"Puts images, PDFs and documents together into one PDF, in the order of their names." = "Fügt Bilder, PDFs und Dokumente zu einer PDF zusammen, sortiert nach Namen.";
+"Combine ${files} into one PDF" = "${files} zu einer PDF zusammenfügen";
+
+"Pack into Archive" = "In Archiv packen";
+"Packs files and folders into one archive." = "Packt Dateien und Ordner in ein Archiv.";
+"Archive" = "Archiv";
+"Pack ${files} into ${format}" = "${files} in ${format} packen";
+
+"Protect PDF with Password" = "PDF mit Passwort schützen";
+"Protect PDF" = "PDF schützen";
+"Saves a copy of the PDF that only opens with the password." = "Sichert eine Kopie der PDF, die sich nur mit dem Passwort öffnen lässt.";
+"PDFs" = "PDFs";
+"Password" = "Passwort";
+"Protect ${files} with ${password}" = "${files} mit ${password} schützen";
+
+"Remove PDF Password" = "PDF-Passwort entfernen";
+"Saves a copy of the protected PDF that opens without a password." = "Sichert eine Kopie der geschützten PDF, die sich ohne Passwort öffnen lässt.";
+"Remove the password ${password} from ${files}" = "Passwort ${password} von ${files} entfernen";

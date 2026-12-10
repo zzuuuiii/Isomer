@@ -9,7 +9,7 @@
 
 <p align="center">
   Dateien auf dem Mac per Rechtsklick umwandeln.<br>
-  Bilder, Videos, Audio, PDFs und Dokumente. Kostenlos, ohne Werbung, nichts wird hochgeladen.
+  Über 100 Formate in einer App. Kostenlos, ohne Limits, und nichts wird hochgeladen.
 </p>
 
 <p align="center">
@@ -25,22 +25,30 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="de/window-dark.png">
-    <img src="de/window-light.png" width="400" alt="Das Fenster „Umwandeln“ mit Format, Größe und Optionen">
+    <img src="de/window-light.png" width="464" alt="Das Fenster „Umwandeln“ mit Format, Größe und Optionen">
   </picture>
 </p>
 
+## Warum Isomer
+
+Die meisten Konverter kosten Geld, erlauben in der Gratisversion nur ein paar Dateien am Tag oder laden die Dateien auf einen Server. Isomer läuft komplett auf dem Mac und ist kostenlos und Open Source. Es gibt keine Größengrenze, kein Tageslimit, kein Wasserzeichen, keine Werbung und kein Konto, und es geht auch offline.
+
+Isomer ersetzt mehrere Programme auf einmal: Bildkonverter, Video- und Audiokonverter, PDF-Werkzeug, E-Book-Konverter und Packprogramm. Es liest über 100 Dateiformate.
+
 ## So geht es
 
-**Im Finder.** Rechtsklick auf eine oder mehrere Dateien und **Umwandeln** wählen, oder die Dateien auswählen und <kbd>⌘</kbd><kbd>U</kbd> drücken. Format wählen und auf **Umwandeln** klicken.
+**Im Finder.** Rechtsklick auf eine oder mehrere Dateien und **Umwandeln** wählen, oder die Dateien auswählen und <kbd>⌘</kbd><kbd>U</kbd> drücken. Format wählen und auf **Umwandeln** klicken. Noch einmal <kbd>⌘</kbd><kbd>U</kbd> schließt das Fenster wieder.
 
 **In der App.** Isomer öffnen und Dateien ins Fenster ziehen. Ein Bild lässt sich auch direkt aus dem Browser hineinziehen, kopierte Dateien mit <kbd>⌘</kbd><kbd>V</kbd> einsetzen.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="de/drop-dark.png">
-    <img src="de/drop-light.png" width="400" alt="Das leere Isomer-Fenster">
+    <img src="de/drop-light.png" width="464" alt="Das leere Isomer-Fenster">
   </picture>
 </p>
+
+**In Kurzbefehlen und Spotlight.** Isomer bringt Aktionen für die Kurzbefehle-App mit: Dateien umwandeln, Dateien verkleinern, Zu einer PDF zusammenfügen, In Archiv packen, PDF mit Passwort schützen und PDF-Passwort entfernen. Sie lassen sich in eigene Kurzbefehle einbauen oder direkt aus Spotlight starten.
 
 Die neue Datei liegt neben dem Original. Das Original bleibt, wie es ist, und es wird nie etwas überschrieben.
 
@@ -50,18 +58,21 @@ Die neue Datei liegt neben dem Original. Das Original bleibt, wie es ist, und es
 | --- | --- | --- |
 | **Bilder** | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, RAW, PSD, SVG, EPS und weitere | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, ICO, PDF |
 | **Videos** | MOV, MP4, MKV, AVI, WebM und weitere | MP4, MOV, MKV, WebM, GIF oder nur der Ton |
-| **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG und weitere | MP3, M4A, WAV, FLAC, AIFF, Opus |
-| **PDF** | | kleinere PDF, einzelne Seiten, ausgewählte Seiten, gedreht, zusammengefügt, JPEG, PNG, Word, Text |
-| **Dokumente** | Word, ODT, RTF, HTML, Text, Markdown, EPUB | PDF, Word, ODT, RTF, Text, HTML, EPUB |
+| **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG und weitere | MP3, M4A, WAV, FLAC, AIFF, Opus, Apple Lossless, iPhone-Klingelton |
+| **PDF** | | kleiner, einzelne Seiten, ausgewählte Seiten, gedreht, zusammengefügt, mit oder ohne Passwort, Bilder, Word, E-Book |
+| **Dokumente** | Word, Pages, ODT, RTF, HTML, Text, Markdown | PDF, Word, ODT, RTF, Text, HTML, EPUB, MOBI, FB2 |
+| **E-Books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, Text, EPUB, MOBI, FB2 |
+| **Tabellen, Präsentationen** | Excel, Numbers, CSV, PowerPoint, Keynote | PDF, Excel, CSV, Numbers, PowerPoint, Keynote, Bilder |
+| **Archive** | ZIP, RAR, 7z, TAR, ISO und weitere | entpackt, ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 |
 
-Bilder und Videos lassen sich außerdem verkleinern, bei Fotos Ort und Kameradaten entfernen, bei Videos der Ton. Gescannte PDFs werden beim Umwandeln in Word oder Text mit Texterkennung gelesen.
+Bilder und Videos lassen sich außerdem verkleinern, bei Fotos Ort und Kameradaten entfernen, bei Videos der Ton. Das Fenster zeigt vorher, wie groß die neue Datei ungefähr wird. Gescannte PDFs werden beim Umwandeln in Word oder Text mit Texterkennung gelesen. Tabellen und Präsentationen brauchen Numbers oder Keynote, beide kostenlos im App Store.
 
-Mehrere Dateien derselben Art werden in einem Durchgang umgewandelt. Bilder und PDFs zusammen ergeben eine PDF, Videos und Audiodateien zusammen ergeben Audio.
+Mehrere Dateien werden in einem Durchgang umgewandelt. Verschiedene Arten passen zusammen, wo es Sinn ergibt: Bilder, PDFs und Dokumente ergeben eine PDF, Fotos und Videos werden zu JPEG und MP4, Videos und Audio zu Audio. Jede Auswahl, auch mit Ordnern, lässt sich in ein Archiv packen.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="de/progress-dark.png">
-    <img src="de/progress-light.png" width="404" alt="Fortschrittsfenster">
+    <img src="de/progress-light.png" width="468" alt="Fortschrittsfenster">
   </picture>
 </p>
 
@@ -85,7 +96,7 @@ Zum Entfernen Isomer aus „Programme“ in den Papierkorb legen.
 
 ## Selbst bauen
 
-Nötig sind die Xcode Command Line Tools und Homebrew mit `ffmpeg`, `ghostscript`, `pngquant` und `webp`.
+Nötig sind Xcode und Homebrew mit `ffmpeg`, `ghostscript`, `pngquant` und `webp`.
 
 ```sh
 ./build.sh               # bauen, DMG erzeugen, nach /Applications installieren

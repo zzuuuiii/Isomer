@@ -20,6 +20,10 @@ struct Note: LocalizedError {
 final class Converter {
     var progress: (Double?) -> Void = { _ in }
     var askPages: (_ file: URL, _ pageCount: Int) -> String? = { _, _ in nil }
+    /// `new`: a password to protect with (asked twice), otherwise the one that opens the file
+    var askPassword: (_ file: URL, _ new: Bool) -> String? = { _, _ in nil }
+    /// Password given during this `perform`, tried first on the next file
+    private var password: String?
     private var process: Process?
     private let lock = NSLock()
     private(set) var cancelled = false
@@ -59,22 +63,74 @@ final class Converter {
         cancelled = false
         outputs = []
         converted = []
+        password = nil
         outputDir = dir
         madeFolders = []
-        let files = input.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let sorted = input.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let parts = action.split(separator: ".", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { throw Fail(L("Unbekannte Aktion \(action)", "Unknown action \(action)")) }
         let (group, op) = (parts[0], parts[1])
 
+        // packing works on the selection itself, folders included
+        if group == "arc", op.hasPrefix("pack:") {
+            try pack(sorted, String(op.dropFirst(5)))
+            if !outputs.isEmpty { converted = sorted }
+            return
+        }
+
+        // folders: the files inside that fit the action; results go into a new folder next to it, with the same subfolders
+        let wanted: Set<FileKind> = switch group {
+        case "img": [.image]
+        case "vid": [.video]
+        case "aud": [.video, .audio]
+        case "pdf": [.pdf]
+        case "doc": [.document]
+        case "app": [.sheet, .slides]
+        case "arc": [.archive]
+        case "mix": [.image, .video, .pdf, .document, .sheet, .slides]
+        default: [.image, .pdf]
+        }
+        var files: [(file: URL, folder: URL?)] = []
+        for u in sorted {
+            if Kinds.isFolder(u) {
+                let inside = Kinds.expand([u]).filter { wanted.contains(Kinds.kind($0)) }
+                    .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                files += inside.map { ($0, u) }
+            } else {
+                files.append((u, nil))
+            }
+        }
+        if files.isEmpty { throw Note(L("Im Ordner ist nichts zum Umwandeln.", "There is nothing to convert in the folder.")) }
+        let userDir = dir
+        var resultRoots: [URL: URL] = [:]
+        func resultRoot(_ folder: URL) throws -> URL {
+            if let r = resultRoots[folder] { return r }
+            outputDir = userDir
+            let r = try self.folder(folder, L("umgewandelt", "converted"))
+            resultRoots[folder] = r
+            return r
+        }
+        defer { for r in resultRoots.values { dropIfEmpty(r) } }
+
         if action == "any.merge" {
-            try mergePDF(files)
-            if !outputs.isEmpty { converted = files }
+            let all = files.map(\.file)
+            if sorted.count == 1, let folder = files.first?.folder {
+                try mergePDF(all, dir: userDir ?? folder.deletingLastPathComponent(), name: folder.lastPathComponent)
+            } else {
+                try mergePDF(all)
+            }
+            if !outputs.isEmpty { converted = all }
+            return
+        }
+
+        if action == "mix.mergepdf" {
+            try mergeMixed(files.map(\.file), dir: userDir)
             return
         }
 
         var problems: [String] = []
         var notes: [String] = []
-        for (i, file) in files.enumerated() {
+        for (i, (file, folder)) in files.enumerated() {
             if cancelled { return }
             let base = Double(i) / Double(files.count)
             let share = 1 / Double(files.count)
@@ -85,12 +141,26 @@ final class Converter {
             let before = outputs.count
             defer { if outputs.count > before { converted.append(file) } }
             do {
+                if let folder {
+                    // same subfolder inside the result folder
+                    let root = try resultRoot(folder)
+                    let sub = file.deletingLastPathComponent().path.dropFirst(folder.path.count).drop { $0 == "/" }
+                    let target = sub.isEmpty ? root : root.appendingPathComponent(String(sub), isDirectory: true)
+                    try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                    madeFolders.insert(target.standardizedFileURL)
+                    outputDir = target
+                } else {
+                    outputDir = userDir
+                }
                 switch group {
                 case "img": try image(op, file)
                 case "vid": try video(op, file)
                 case "aud": try audio(op, file)
                 case "pdf": try pdf(op, file)
                 case "doc": try document(op, file)
+                case "app": try office(op, file)
+                case "arc": try archive(op, file)
+                case "mix": try mixed(op, file)
                 default: throw Fail(L("Unbekannte Aktion \(action)", "Unknown action \(action)"))
                 }
             } catch let n as Note {
@@ -133,7 +203,7 @@ final class Converter {
     }
 
     func baseName(_ url: URL, _ suffix: String? = nil) -> String {
-        let b = url.deletingPathExtension().lastPathComponent
+        let b = Kinds.stem(url)
         return suffix.map { "\(b) (\($0))" } ?? b
     }
 
@@ -191,6 +261,7 @@ final class Converter {
     static let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
 
     static func tool(_ name: String) throws -> String {
+        if name.hasPrefix("/") { return name }
         // bundled tools in the app first, then Homebrew
         for dir in [helpers.appendingPathComponent("bin").path, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
             let p = "\(dir)/\(name)"
@@ -211,6 +282,13 @@ final class Converter {
             let share = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ghostscript").path
             var env = ProcessInfo.processInfo.environment
             env["GS_LIB"] = ["Resource/Init", "lib", "Resource/Font", "fonts", "iccprofiles"].map { "\(share)/\($0)" }.joined(separator: ":")
+            p.environment = env
+        }
+        if tool == "/usr/bin/tar" {
+            // names with umlauts need a UTF-8 locale, apps started from Finder have none
+            var env = ProcessInfo.processInfo.environment
+            env["LC_ALL"] = "en_US.UTF-8"
+            env["COPYFILE_DISABLE"] = "1"
             p.environment = env
         }
         let out = Pipe(), err = Pipe()
@@ -273,6 +351,7 @@ final class Converter {
     private let imageTypes: [String: String] = [
         "jpg": "public.jpeg", "png": "public.png", "heic": "public.heic", "avif": "public.avif",
         "tiff": "public.tiff", "gif": "com.compuserve.gif", "bmp": "com.microsoft.bmp", "ico": "com.microsoft.ico",
+        "icns": "com.apple.icns",
     ]
     private let lossyQuality: [String: Double] = ["jpg": 0.9, "heic": 0.82, "avif": 0.8]
 
@@ -331,6 +410,23 @@ final class Converter {
         ctx.interpolationQuality = .high
         ctx.draw(img, in: CGRect(x: (Double(side) - w) / 2, y: (Double(side) - h) / 2, width: w, height: h))
         return ctx.makeImage() ?? img
+    }
+
+    /// Mac icon: square, in all the sizes macOS uses (16 to 1024 pixels)
+    func writeICNS(_ img: CGImage, to url: URL) throws {
+        let long = max(img.width, img.height)
+        let sizes = [16, 32, 64, 128, 256, 512, 1024].filter { $0 <= max(long, 16) }
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "com.apple.icns" as CFString, sizes.count, nil) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        for side in sizes {
+            guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            let k = Double(side) / Double(long)
+            let w = Double(img.width) * k, h = Double(img.height) * k
+            ctx.interpolationQuality = .high
+            ctx.draw(img, in: CGRect(x: (Double(side) - w) / 2, y: (Double(side) - h) / 2, width: w, height: h))
+            if let i = ctx.makeImage() { CGImageDestinationAddImage(dest, i, nil) }
+        }
+        guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
     }
 
     func pixelSize(_ s: CGImageSource) -> (Int, Int) {
@@ -392,6 +488,7 @@ final class Converter {
 
     func write(_ img: CGImage, to url: URL, ext: String, quality: Double?, props: [CFString: Any] = [:]) throws {
         if ext == "webp" { return try writeWebP(img, to: url, quality: quality) }
+        if ext == "icns" { return try writeICNS(img, to: url) }
         guard let type = imageTypes[ext],
               let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else { throw Fail(L("Format \(ext) wird nicht unterstützt", "Format \(ext) isn’t supported")) }
         var p = props
@@ -420,9 +517,11 @@ final class Converter {
         let writable = Set(imageTypes.keys).union(["webp"])
 
         switch op {
-        case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp", "ico":
+        case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp", "ico", "icns":
             try produce(dir, baseName(file), op) { out in
-                if op == "ico" {
+                if op == "icns" {
+                    try writeICNS(try oriented(s), to: out)
+                } else if op == "ico" {
                     try write(try oriented(s), to: out, ext: "ico", quality: nil)
                 } else if op == "webp" {
                     let img = try oriented(s)
@@ -541,7 +640,7 @@ final class Converter {
         let ext = Kinds.norm(file)
         let fmt = o["fmt"].flatMap { $0 == "same" ? nil : $0 } ?? ext
         if fmt == "mp4" { return try gifVideo(file) }
-        if fmt == "ico" { return try image("ico", file) }   // always at most 256 px, nothing to resize or compress
+        if fmt == "ico" || fmt == "icns" { return try image(fmt, file) }   // always at most 256 px, nothing to resize or compress
         let size = o["size"] ?? ""
         let small = o["small"] == "1", strip = o["strip"] == "1"
         let changes = fmt != ext
@@ -568,7 +667,8 @@ final class Converter {
                 maxPixel = max(1, long * pct / 100); labels.append("\(pct) %")
             }
         }
-        if small { labels.append(L("komprimiert", "compressed")) }
+        // a smaller size step also compresses a bit; the size already says it in the name
+        if small && maxPixel == nil { labels.append(L("komprimiert", "compressed")) }
         if strip { labels.append(L("ohne Metadaten", "no metadata")) }
         let name = labels.isEmpty ? baseName(file) : baseName(file, labels.joined(separator: ", "))
         try produce(file.deletingLastPathComponent(), name, target) { out in
@@ -614,7 +714,12 @@ final class Converter {
 
     func openPDF(_ file: URL) throws -> PDFDocument {
         guard let doc = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen", "Can’t open the PDF")) }
-        if doc.isLocked { throw Fail(L("PDF ist passwortgeschützt", "The PDF is password protected")) }
+        if doc.isLocked {
+            if let password, doc.unlock(withPassword: password) { return doc }
+            guard let given = askPassword(file, false) else { throw Fail(L("Abgebrochen", "Cancelled")) }
+            guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort für \(file.lastPathComponent)", "Wrong password for \(file.lastPathComponent)")) }
+            password = given
+        }
         return doc
     }
 
@@ -624,9 +729,59 @@ final class Converter {
         guard doc.write(to: url) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
     }
 
-    func mergePDF(_ files: [URL]) throws {
-        let dir = files[0].deletingLastPathComponent()
-        try produce(dir, L("Zusammengefügt", "Merged"), "pdf") { out in
+    /// Files of different kinds, each by its own kind:
+    /// compat = photos to JPEG and videos to MP4, pdf = everything to PDF
+    func mixed(_ op: String, _ file: URL) throws {
+        let ext = Kinds.norm(file)
+        switch (op, Kinds.kind(file)) {
+        case ("compat", .image):
+            // JPEG, PNG and GIF open everywhere already
+            if ["jpg", "png", "gif"].contains(ext) { return }
+            try image("jpg", file)
+        case ("compat", .video):
+            if ext == "mp4" { return }
+            try video("mp4", file)
+        case ("pdf", .image): try image("pdf", file)
+        case ("pdf", .document): try document("pdf", file)
+        case ("pdf", .sheet), ("pdf", .slides): try office("pdf", file)
+        case ("pdf", .pdf): return
+        default: throw Note(L("\(file.lastPathComponent) passt nicht dazu.", "\(file.lastPathComponent) doesn’t fit."))
+        }
+    }
+
+    /// Pictures, PDFs, Word files, spreadsheets and presentations as one PDF, in the order of the selection
+    func mergeMixed(_ files: [URL], dir: URL?) throws {
+        let work = fm.temporaryDirectory.appendingPathComponent("isomer-merge-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let outer = progress
+        var parts: [URL] = []
+        for (i, f) in files.enumerated() {
+            if cancelled { return }
+            outer(Double(i) / Double(files.count) * 0.8)
+            switch Kinds.kind(f) {
+            case .pdf, .image:
+                parts.append(f)
+            default:
+                // converted into the work folder, then taken out of the results again
+                outputDir = work
+                progress = { _ in }
+                defer { progress = outer }
+                let before = outputs.count
+                if Kinds.kind(f) == .document { try document("pdf", f) } else { try office("pdf", f) }
+                guard outputs.count > before, let pdf = outputs.last else { throw Fail(L("\(f.lastPathComponent) ließ sich nicht in PDF umwandeln", "Couldn’t turn \(f.lastPathComponent) into a PDF")) }
+                outputs.removeLast(outputs.count - before)
+                parts.append(pdf)
+            }
+        }
+        outputDir = dir
+        try mergePDF(parts, dir: dir ?? files[0].deletingLastPathComponent())
+        if !outputs.isEmpty { converted = files }
+    }
+
+    func mergePDF(_ files: [URL], dir: URL? = nil, name: String? = nil) throws {
+        let dir = dir ?? files[0].deletingLastPathComponent()
+        try produce(dir, name ?? L("Zusammengefügt", "Merged"), "pdf") { out in
             var pages: [PDFPage] = []
             var sources: [PDFDocument] = []   // keep the documents alive that the pages belong to
             for (i, f) in files.enumerated() {
@@ -681,12 +836,12 @@ final class Converter {
             if cancelled { return }
             try produce(dir, baseName(file), "txt") { out in try text.write(to: out, atomically: false, encoding: .utf8) }
 
-        case "docx":
+        case "docx", "epub":
             let doc = try openPDF(file)
             let all = NSMutableAttributedString()
             for i in 0..<doc.pageCount {
                 if let a = doc.page(at: i)?.attributedString {
-                    if all.length > 0 { all.append(NSAttributedString(string: "\n\u{0C}")) }
+                    if all.length > 0 { all.append(NSAttributedString(string: op == "epub" ? "\n" : "\n\u{0C}")) }
                     all.append(a)
                 }
             }
@@ -697,7 +852,8 @@ final class Converter {
                 ]))
                 if cancelled { return }
             }
-            try produce(dir, baseName(file), "docx") { out in
+            try produce(dir, baseName(file), op) { out in
+                if op == "epub" { return try writeEPUB(reflow(all), title: baseName(file), to: out) }
                 let data = try all.data(from: NSRange(location: 0, length: all.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
                 try data.write(to: out)
             }
@@ -734,6 +890,38 @@ final class Converter {
                 try save(indices.compactMap { doc.page(at: $0) }, to: out)
             }
 
+        case "lock":
+            if PDFDocument(url: file)?.isEncrypted == true {
+                throw Note(L("\(file.lastPathComponent) hat schon ein Passwort.", "\(file.lastPathComponent) already has a password."))
+            }
+            let doc = try openPDF(file)
+            // the same password for every file of this run
+            if password == nil {
+                guard let new = askPassword(file, true), !new.isEmpty else { return }
+                password = new
+            }
+            try produce(dir, baseName(file, L("geschützt", "protected")), "pdf") { out in
+                guard doc.write(to: out, withOptions: [.userPasswordOption: password!, .ownerPasswordOption: password!]) else {
+                    throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF"))
+                }
+            }
+
+        case "unlock":
+            guard let probe = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen", "Can’t open the PDF")) }
+            if !probe.isEncrypted { throw Note(L("\(file.lastPathComponent) hat kein Passwort.", "\(file.lastPathComponent) has no password.")) }
+            let doc = try openPDF(file)
+            try produce(dir, baseName(file, L("ohne Passwort", "unlocked")), "pdf") { out in
+                // a copy of the pages: writing the opened file again would keep the encryption
+                let plain = PDFDocument()
+                for i in 0..<doc.pageCount { if let p = doc.page(at: i)?.copy() as? PDFPage { plain.insert(p, at: plain.pageCount) } }
+                if let attrs = doc.documentAttributes { plain.documentAttributes = attrs }
+                guard plain.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+            }
+            if PDFDocument(url: outputs.last!)?.isEncrypted == true {
+                try? fm.removeItem(at: outputs.removeLast())
+                throw Fail(L("Das Passwort ließ sich nicht entfernen.", "The password couldn’t be removed."))
+            }
+
         case "rotateR", "rotateL":
             let doc = try openPDF(file)
             for i in 0..<doc.pageCount {
@@ -744,6 +932,11 @@ final class Converter {
             }
 
         case "compress", "compress2":
+            // Ghostscript can't read the password; the result would lose its protection anyway
+            if PDFDocument(url: file)?.isEncrypted == true {
+                throw Note(L("\(file.lastPathComponent) ist geschützt. Erst das Passwort entfernen, dann verkleinern.",
+                             "\(file.lastPathComponent) is protected. Remove the password first, then make it smaller."))
+            }
             let strong = op == "compress2"
             let res = strong ? "100" : "150"
             try produce(dir, baseName(file, L("komprimiert", "compressed")), "pdf") { out in
@@ -917,9 +1110,9 @@ final class Converter {
             let filter = "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
             try produce(dir, baseName(file), "gif") { try ffmpeg(file, ["-vf", filter, "-loop", "0"], out: $0, duration: p.duration) }
 
-        case "mp3", "m4a", "wav", "flac", "aiff", "opus":
+        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
             if p.a.isEmpty { throw Fail(L("Das Video hat keinen Ton", "The video has no sound")) }
-            try produce(dir, baseName(file), op) { try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + audioCodec(op, p), out: $0, duration: p.duration) }
+            try produce(dir, baseName(file), audioExt(op)) { try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + audioCodec(op, p), out: $0, duration: p.duration) }
 
         case "compress":
             let outExt = ext == "mov" ? "mov" : "mp4"
@@ -957,7 +1150,7 @@ final class Converter {
     func videoCustom(_ o: [String: String], _ file: URL) throws {
         let ext = Kinds.norm(file)
         let fmt = o["fmt"] ?? "same"
-        if ["mp3", "m4a", "wav", "flac", "aiff", "opus", "gif"].contains(fmt) { return try video(fmt, file) }
+        if ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r", "gif"].contains(fmt) { return try video(fmt, file) }
         let container = fmt == "same" ? (["mp4", "mov", "mkv", "webm"].contains(ext) ? ext : "mp4") : fmt
         let size = o["size"] ?? ""
         let small = o["small"] == "1", mute = o["mute"] == "1"
@@ -989,7 +1182,7 @@ final class Converter {
         }
         var labels: [String] = []
         if !size.isEmpty { labels.append("\(size)p") }
-        if small { labels.append(L("komprimiert", "compressed")) }
+        if small && size.isEmpty { labels.append(L("komprimiert", "compressed")) }
         if mute { labels.append(L("ohne Ton", "no sound")) }
         let name = labels.isEmpty ? baseName(file) : baseName(file, labels.joined(separator: ", "))
         try produce(file.deletingLastPathComponent(), name, container) { out in
@@ -998,12 +1191,20 @@ final class Converter {
         }
     }
 
+    func audioExt(_ target: String) -> String { target == "alac" ? "m4a" : target }
+
     func audioCodec(_ target: String, _ p: Probe) -> [String] {
         let hi = p.bits > 16
         // same codec already: copy without re-encoding (no quality loss, much faster)
-        let same: [String: Set<String>] = ["mp3": ["mp3"], "m4a": ["aac"], "flac": ["flac"], "opus": ["opus"]]
+        let same: [String: Set<String>] = ["mp3": ["mp3"], "m4a": ["aac"], "flac": ["flac"], "opus": ["opus"], "alac": ["alac"]]
         if same[target]?.contains(p.a) == true { return ["-c:a", "copy"] }
         switch target {
+        // Apple Lossless keeps the full quality in an .m4a file
+        case "alac": return ["-c:a", "alac"]
+        // iPhone ringtone: at most 40 seconds, fades out at the end
+        case "m4r":
+            let cut = min(40, p.duration > 0 ? p.duration : 40)
+            return ["-t", "40", "-af", "afade=t=out:st=\(max(0, cut - 2)):d=2", "-c:a", "aac_at", "-b:a", "256k", "-f", "ipod"]
         case "mp3": return ["-c:a", "libmp3lame", "-q:a", "2"]
         case "m4a": return ["-c:a", "aac_at", "-b:a", "256k"]
         case "wav": return ["-c:a", hi ? "pcm_s24le" : "pcm_s16le"]
@@ -1020,7 +1221,7 @@ final class Converter {
             let ext = Kinds.norm(file)
             let fmt = o["fmt"].flatMap { $0 == "same" ? nil : $0 } ?? ext
             // lossless targets can't be shrunk; if the format stays, compress as with "Reduce"
-            let small = o["small"] == "1" && (fmt == ext || !["wav", "flac", "aiff"].contains(fmt))
+            let small = o["small"] == "1" && (fmt == ext || !["wav", "flac", "aiff", "alac", "m4r"].contains(fmt))
             if !small {
                 if fmt == ext { throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change.")) }
                 return try audio(fmt, file)
@@ -1043,8 +1244,8 @@ final class Converter {
         if p.a.isEmpty { throw Fail(L("\(file.lastPathComponent) hat keinen Ton", "\(file.lastPathComponent) has no sound")) }
         let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         switch op {
-        case "mp3", "m4a", "wav", "flac", "aiff", "opus":
-            try produce(dir, baseName(file), op) { try ffmpeg(file, base + audioCodec(op, p), out: $0, duration: p.duration) }
+        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
+            try produce(dir, baseName(file), audioExt(op)) { try ffmpeg(file, base + audioCodec(op, p), out: $0, duration: p.duration) }
         case "compress":
             let ext = Kinds.norm(file)
             let (outExt, codec): (String, [String]) = switch ext {
@@ -1062,6 +1263,233 @@ final class Converter {
         }
     }
 
+    // MARK: Archives (with the archive tools built into macOS)
+
+    static let tar = "/usr/bin/tar"
+    static let ditto = "/usr/bin/ditto"
+
+    /// Packs files and folders: one item keeps its name, several go into "Archive"
+    func pack(_ items: [URL], _ fmt: String) throws {
+        guard let first = items.first else { return }
+        let parent = first.deletingLastPathComponent()
+        // the archive keeps the names relative to one folder; Finder selections always share one
+        if items.contains(where: { $0.deletingLastPathComponent().standardizedFileURL != parent.standardizedFileURL }) {
+            throw Fail(L("Nur Dateien aus demselben Ordner lassen sich zusammen packen.", "Only files from the same folder can be packed together."))
+        }
+        let name = items.count == 1 ? (Kinds.isFolder(first) ? first.lastPathComponent : Kinds.stem(first)) : L("Archiv", "Archive")
+        try produce(parent, name, archiveExt(fmt)) { out in
+            try writeArchive(items.map(\.lastPathComponent), from: parent, fmt: fmt, to: out)
+        }
+    }
+
+    func archiveExt(_ fmt: String) -> String { ["tgz": "tar.gz", "txz": "tar.xz", "tbz2": "tar.bz2"][fmt] ?? fmt }
+
+    /// Names are relative to `base`
+    func writeArchive(_ names: [String], from base: URL, fmt: String, to out: URL) throws {
+        progress(nil)
+        if fmt == "zip", names.count == 1 {
+            // like Finder's "Compress": readable everywhere, keeps Mac file details separately
+            try run(Self.ditto, ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", base.appendingPathComponent(names[0]).path, out.path])
+            return
+        }
+        var args = ["-c", "--no-mac-metadata", "--exclude", ".DS_Store", "-f", out.path]
+        switch fmt {
+        case "zip": args += ["--format", "zip"]
+        case "7z": args += ["--format", "7zip", "--options", "7zip:compression=lzma2"]
+        case "tar": args += ["--format", "pax"]
+        case "txz": args += ["--format", "pax", "-J"]
+        case "tbz2": args += ["--format", "pax", "-j"]
+        default: args += ["--format", "pax", "-z"]   // tgz
+        }
+        try run(Self.tar, args + ["-C", base.path, "--"] + names)
+    }
+
+    /// Unpacks into an empty folder
+    func unpack(_ file: URL, into dir: URL) throws {
+        do {
+            if Kinds.norm(file) == "zip" {
+                try run(Self.ditto, ["-x", "-k", file.path, dir.path])
+            } else {
+                try run(Self.tar, ["-x", "--no-same-owner", "-f", file.path, "-C", dir.path])
+            }
+        } catch {
+            if cancelled { throw error }
+            throw Fail(L("Das Archiv ließ sich nicht entpacken. Vielleicht ist es beschädigt oder mit einem Passwort geschützt.",
+                         "The archive couldn’t be unpacked. It may be damaged or protected with a password."))
+        }
+        // Mac details from zips made elsewhere, not real files
+        try? fm.removeItem(at: dir.appendingPathComponent("__MACOSX"))
+        try? fm.removeItem(at: dir.appendingPathComponent(".DS_Store"))
+    }
+
+    func archive(_ op: String, _ file: URL) throws {
+        let dir = outputDir ?? file.deletingLastPathComponent()
+        let work = dir.appendingPathComponent(".umwandeln-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        lock.lock(); workFolders.insert(work); lock.unlock()
+        defer {
+            try? fm.removeItem(at: work)
+            lock.lock(); workFolders.remove(work); lock.unlock()
+        }
+        try unpack(file, into: work)
+        let top = ((try? fm.contentsOfDirectory(atPath: work.path)) ?? []).sorted()
+        if top.isEmpty { throw Note(L("\(file.lastPathComponent) ist leer.", "\(file.lastPathComponent) is empty.")) }
+
+        if op == "unpack" {
+            // like Archive Utility: a single folder inside comes out as it is, otherwise a folder named like the archive
+            if top.count == 1, Kinds.isFolder(work.appendingPathComponent(top[0])) {
+                var target = dir.appendingPathComponent(top[0], isDirectory: true)
+                var n = 1
+                while fm.fileExists(atPath: target.path) { n += 1; target = dir.appendingPathComponent("\(top[0]) \(n)", isDirectory: true) }
+                try fm.moveItem(at: work.appendingPathComponent(top[0]), to: target)
+                outputs.append(target)
+            } else {
+                var target = dir.appendingPathComponent(Kinds.stem(file), isDirectory: true)
+                var n = 1
+                while fm.fileExists(atPath: target.path) { n += 1; target = dir.appendingPathComponent("\(Kinds.stem(file)) \(n)", isDirectory: true) }
+                try fm.moveItem(at: work, to: target)
+                outputs.append(target)
+            }
+            return
+        }
+        if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
+        try produce(dir, Kinds.stem(file), archiveExt(op)) { out in
+            if op == "zip", top.count == 1 {
+                try run(Self.ditto, ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", work.appendingPathComponent(top[0]).path, out.path])
+            } else {
+                try writeArchive(top, from: work, fmt: op, to: out)
+            }
+        }
+    }
+
+    // MARK: Pages, Numbers and Keynote (and Office files through them)
+
+    enum IWork: String {
+        case pages, numbers, keynote
+        var ids: [String] {
+            switch self {
+            case .pages: ["com.apple.iWork.Pages", "com.apple.Pages"]
+            case .numbers: ["com.apple.iWork.Numbers", "com.apple.Numbers"]
+            case .keynote: ["com.apple.iWork.Keynote", "com.apple.Keynote"]
+            }
+        }
+        var name: String { rawValue.capitalized }
+        /// bundle ID of the installed app, nil if it isn't installed
+        var installed: String? { ids.first { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil } }
+
+        static func handling(_ url: URL) -> IWork? {
+            let e = Kinds.norm(url)
+            if e == "pages" { return .pages }
+            if Kinds.sheet.contains(e) { return .numbers }
+            if Kinds.slides.contains(e) { return .keynote }
+            return nil
+        }
+    }
+
+    /// Spreadsheets and presentations
+    func office(_ op: String, _ file: URL) throws {
+        guard let app = IWork.handling(file) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
+        let dir = file.deletingLastPathComponent()
+        if op == "jpg" || op == "png" {
+            // one image per slide, in a folder
+            let target = try folder(file, L("Folien", "Slides"))
+            let work = target.appendingPathComponent(".umwandeln-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: work, withIntermediateDirectories: false)
+            lock.lock(); workFolders.insert(work); lock.unlock()
+            defer {
+                try? fm.removeItem(at: work)
+                lock.lock(); workFolders.remove(work); lock.unlock()
+            }
+            do {
+                let out = work.appendingPathComponent("folien", isDirectory: true)
+                try iwork(app, file, op, to: out)
+                let made = ((try? fm.contentsOfDirectory(at: out, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
+                guard !made.isEmpty else { throw Fail(L("Keine Ausgabe entstanden", "No output was created")) }
+                for f in made { try fm.moveItem(at: f, to: target.appendingPathComponent(f.lastPathComponent)) }
+                outputs.append(target)
+            } catch {
+                try? fm.removeItem(at: work)
+                dropIfEmpty(target)
+                throw error
+            }
+            return
+        }
+        try produce(dir, baseName(file), op) { out in try iwork(app, file, op, to: out) }
+    }
+
+    /// Opens the file in Pages, Numbers or Keynote, exports it and closes it again
+    func iwork(_ app: IWork, _ file: URL, _ target: String, to out: URL) throws {
+        guard let id = app.installed else {
+            throw Fail(L("Dafür muss \(app.name) installiert sein (kostenlos im App Store).", "This needs \(app.name), free on the App Store."))
+        }
+        let how: String = switch (app, target) {
+        case (_, "pdf"): "export d to POSIX file dst as PDF"
+        case (.pages, "docx"): "export d to POSIX file dst as Microsoft Word"
+        case (.pages, "epub"): "export d to POSIX file dst as EPUB"
+        case (.pages, "rtf"): "export d to POSIX file dst as formatted text"
+        case (.pages, "txt"): "export d to POSIX file dst as unformatted text"
+        case (.numbers, "xlsx"): "export d to POSIX file dst as Microsoft Excel"
+        case (.numbers, "csv"): "export d to POSIX file dst as CSV"
+        case (.keynote, "pptx"): "export d to POSIX file dst as Microsoft PowerPoint"
+        case (.keynote, "jpg"): "export d to POSIX file dst as slide images with properties {image format:JPEG}"
+        case (.keynote, "png"): "export d to POSIX file dst as slide images with properties {image format:PNG}"
+        case (_, "pages"), (_, "numbers"), (_, "key"): "save d in POSIX file dst"
+        default: ""
+        }
+        guard !how.isEmpty else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        let script = """
+        on run argv
+            set src to item 1 of argv
+            set dst to item 2 of argv
+            set wasRunning to application id "\(id)" is running
+            set d to missing value
+            set f to (POSIX file src) as alias
+            tell application id "\(id)"
+                try
+                    with timeout of 900 seconds
+                        set d to open f
+                        if d is missing value then error "not opened" number -43
+                        \(how)
+                    end timeout
+                    close d saving no
+                on error e number n
+                    if d is not missing value then close d saving no
+                    if not wasRunning then quit saving no
+                    error e number n
+                end try
+                if not wasRunning then quit saving no
+            end tell
+        end run
+        """
+        progress(nil)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script, file.path, out.path]
+        let err = Pipe()
+        p.standardError = err
+        p.standardOutput = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        lock.lock(); process = p; let stop = cancelled; lock.unlock()
+        if stop { p.terminate() }
+        let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        lock.lock(); process = nil; lock.unlock()
+        if cancelled { throw Fail(L("Abgebrochen", "Cancelled")) }
+        guard p.terminationStatus == 0 else {
+            FileHandle.standardError.write(Data("osascript: \(msg)\n".utf8))
+            if msg.contains("-1743") || msg.contains("-10004") {
+                throw Fail(L("Isomer darf \(app.name) nicht steuern. Erlauben unter Systemeinstellungen → Datenschutz & Sicherheit → Automation.",
+                             "Isomer isn’t allowed to control \(app.name). Allow it in System Settings → Privacy & Security → Automation."))
+            }
+            if msg.contains("(-43)") {
+                throw Fail(L("\(app.name) konnte die Datei nicht öffnen.", "\(app.name) couldn’t open the file."))
+            }
+            throw Fail(L("\(app.name) konnte die Datei nicht umwandeln.", "\(app.name) couldn’t convert the file."))
+        }
+    }
+
     // MARK: Documents (Word, RTF, ODT, HTML, text)
 
     func readDocument(_ file: URL) throws -> NSAttributedString {
@@ -1070,7 +1498,7 @@ final class Converter {
             "html": .html, "webarchive": .webArchive,
         ]
         let ext = Kinds.norm(file)
-        if ext == "epub" { return try readEPUB(file).chapters.reduce(into: NSMutableAttributedString()) { all, chapter in
+        if Kinds.book.contains(ext) { return try readBook(file).chapters.reduce(into: NSMutableAttributedString()) { all, chapter in
             if all.length > 0 { all.append(NSAttributedString(string: "\n")) }
             all.append(chapter)
         } }
@@ -1094,15 +1522,34 @@ final class Converter {
         ])
     }
 
-    func document(_ op: String, _ file: URL) throws {
-        if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
-        let dir = file.deletingLastPathComponent()
+    func document(_ op: String, _ input: URL) throws {
+        if Kinds.norm(input) == op { throw Note(L("\(input.lastPathComponent) ist schon in diesem Format.", "\(input.lastPathComponent) is already in this format.")) }
+        let dir = input.deletingLastPathComponent()
         defer { cleanUpBooks() }
+        // Pages: exported by Pages itself; for the other formats it goes through Word first
+        if op == "pages" || (Kinds.norm(input) == "pages" && ["pdf", "docx", "epub", "rtf", "txt"].contains(op)) {
+            try produce(dir, baseName(input), op) { try iwork(.pages, input, op, to: $0) }
+            return
+        }
+        var file = input
+        if Kinds.norm(input) == "pages" {
+            let tmp = fm.temporaryDirectory.appendingPathComponent("Isomer-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            file = tmp.appendingPathComponent(baseName(input)).appendingPathExtension("docx")
+            try iwork(.pages, input, "docx", to: file)
+            return try documentFrom(file, op, named: baseName(input), in: dir)
+        }
+        try documentFrom(file, op, named: baseName(input), in: dir)
+    }
+
+    private func documentFrom(_ file: URL, _ op: String, named name: String, in dir: URL) throws {
         // E-book to PDF: each chapter starts on a new page
-        if op == "pdf", Kinds.norm(file) == "epub" {
-            let (chapters, cover) = try readEPUB(file)
-            try produce(dir, baseName(file), op) { out in
+        if op == "pdf", Kinds.book.contains(Kinds.norm(file)) {
+            let (chapters, cover) = try readBook(file)
+            try produce(dir, name, op) { out in
                 var pages: [PDFPage] = []
+                var sources: [PDFDocument] = []   // pages need their document alive, or they come out blank
                 if let cover, let page = try? pdfPage(cover) { pages.append(page) }
                 for (i, chapter) in chapters.enumerated() {
                     if cancelled { return }
@@ -1110,6 +1557,7 @@ final class Converter {
                     let part = out.deletingLastPathComponent().appendingPathComponent("kapitel-\(i).pdf")
                     try onMain { try printPDF(chapter, to: part) }
                     guard let d = PDFDocument(url: part) else { continue }
+                    sources.append(d)
                     // without the empty page that trailing line breaks can leave at the end of a chapter
                     var count = d.pageCount
                     if count > 1, let last = d.page(at: count - 1), (last.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1122,11 +1570,13 @@ final class Converter {
         }
         let doc = try readDocument(file)
         let range = NSRange(location: 0, length: doc.length)
-        try produce(dir, baseName(file), op) { out in
+        try produce(dir, name, op) { out in
             switch op {
             case "pdf": try onMain { try printPDF(doc, to: out) }
-            case "epub": try writeEPUB(doc, title: baseName(file), to: out)
-            case "txt": try doc.string.write(to: out, atomically: false, encoding: .utf8)
+            case "epub": try writeEPUB(doc, title: name, to: out)
+            case "mobi": try writeMOBI(try chapters(file, doc), title: name, to: out)
+            case "fb2": try writeFB2(try chapters(file, doc), title: name, to: out)
+            case "txt": try doc.string.replacingOccurrences(of: "\u{FFFC}", with: "").write(to: out, atomically: false, encoding: .utf8)
             case "docx", "odt", "rtf", "html":
                 let t: NSAttributedString.DocumentType = ["docx": .officeOpenXML, "odt": .openDocument, "rtf": .rtf, "html": .html][op]!
                 let data = try onMain { try doc.data(from: range, documentAttributes: [.documentType: t]) }
@@ -1187,7 +1637,7 @@ final class Converter {
     // MARK: E-books (EPUB)
 
     /// Unpacked e-books, removed once the conversion is done
-    private var bookFolders: [URL] = []
+    var bookFolders: [URL] = []
 
     func cleanUpBooks() {
         for f in bookFolders { try? fm.removeItem(at: f) }

@@ -27,6 +27,32 @@ enum Settings {
     }
 }
 
+// MARK: - Activation
+
+/// Brings a window to the front as the key window of the active app.
+/// macOS can turn an activation down (for example right after a drop or a Services call while Finder is still active):
+/// then it is asked again a moment later, so the keyboard doesn't stay with the other app.
+enum Activation {
+    static func bring(_ window: NSWindow) {
+        attempt(window)
+        for delay in [0.15, 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard window.isVisible, !window.isMiniaturized, !(NSApp.isActive && window.isKeyWindow) else { return }
+                // another window of Isomer is in use (an alert, a sheet): leave it alone
+                if NSApp.isActive, NSApp.keyWindow != nil { return }
+                attempt(window)
+            }
+        }
+    }
+
+    private static func attempt(_ window: NSWindow) {
+        window.orderFrontRegardless()
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+}
+
 // MARK: - Updates
 
 /// Asks GitHub for the latest release and offers the DMG if it is newer.
@@ -34,7 +60,14 @@ enum Updater {
     static let latest = URL(string: "https://api.github.com/repos/zzuuuiii/Isomer/releases/latest")!
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
     private static var running = false
+    /// a manual check asked while an automatic one was already running still gets an answer
+    private static var answer = false
+    /// found automatically while a window was open or something was converting: offered once Isomer is idle
+    private static var waiting: (version: String, url: URL?)?
+    /// set by the app: nothing open or running that an alert would get in the way of
+    static var idle: () -> Bool = { true }
     private static let lastCheck = "letzteUpdatePruefung"
+    private static let skipped = "uebersprungeneVersion"
 
     /// Automatic: at most once a day, only speaks up if there is something new
     static func checkIfDue() {
@@ -45,6 +78,7 @@ enum Updater {
     }
 
     static func check(manual: Bool) {
+        if manual { answer = true }
         guard !running else { return }
         running = true
         var req = URLRequest(url: latest, timeoutInterval: 15)
@@ -58,6 +92,8 @@ enum Updater {
             let page = json?["html_url"] as? String
             DispatchQueue.main.async {
                 running = false
+                let manual = answer
+                answer = false
                 // only a successful answer counts; offline at launch means: try again next time
                 if ok { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck) }
                 guard ok, let version else {
@@ -68,9 +104,19 @@ enum Updater {
                     if manual { tell(L("Isomer ist aktuell", "Isomer is up to date"), L("Version \(current) ist die neueste.", "Version \(current) is the latest.")) }
                     return
                 }
-                offer(version, URL(string: dmg ?? page ?? "https://github.com/zzuuuiii/Isomer/releases/latest"))
+                // a version skipped once is only offered again when asked for
+                if !manual, UserDefaults.standard.string(forKey: skipped) == version { return }
+                let url = URL(string: dmg ?? page ?? "https://github.com/zzuuuiii/Isomer/releases/latest")
+                if manual || idle() { offer(version, url, manual: manual) } else { waiting = (version, url) }
             }
         }.resume()
+    }
+
+    /// Offers an update found while Isomer was busy
+    static func offerWaiting() {
+        guard let w = waiting, idle() else { return }
+        waiting = nil
+        offer(w.version, w.url, manual: false)
     }
 
     /// "1.10" > "1.9"
@@ -91,7 +137,7 @@ enum Updater {
         a.runModal()
     }
 
-    private static func offer(_ version: String, _ url: URL?) {
+    private static func offer(_ version: String, _ url: URL?, manual: Bool) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = L("Isomer \(version) ist da", "Isomer \(version) is available")
@@ -99,6 +145,11 @@ enum Updater {
                               "You have version \(current). The new version will download; then open Isomer.dmg and replace the app in Applications.")
         a.addButton(withTitle: L("Laden", "Download"))
         a.addButton(withTitle: L("Später", "Later"))
-        if a.runModal() == .alertFirstButtonReturn, let url { NSWorkspace.shared.open(url) }
+        if !manual { a.addButton(withTitle: L("Diese Version überspringen", "Skip This Version")) }
+        switch a.runModal() {
+        case .alertFirstButtonReturn: if let url { NSWorkspace.shared.open(url) }
+        case .alertThirdButtonReturn: UserDefaults.standard.set(version, forKey: skipped)
+        default: break
+        }
     }
 }

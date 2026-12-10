@@ -14,6 +14,13 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     private let stage = Stage()
     private var current: NSView?
     private var dialog: ConvertDialog?
+
+    /// ⌘U again while the options are shown: back to the empty window, like Cancel
+    func cancelOptions() -> Bool {
+        guard page == .options, window.isKeyWindow, let dialog else { return false }
+        dialog.cancel()
+        return true
+    }
     private var progressPage: ProgressPage?
     private let emptyModel = DropModel()
     private lazy var emptyView: NSView = {
@@ -36,8 +43,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
         window.title = "Isomer"
-        // content runs up under the window buttons, without a separate title bar (current macOS look)
-        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         // an empty toolbar moves the window buttons further in, onto the left edge of the content
@@ -74,11 +79,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     }
 
     /// In front and active, also right after a drop from Finder (Finder is still the active app then)
-    func front() {
-        window.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
+    func front() { Activation.bring(window) }
 
     /// Swaps the page: old one fades out, new one fades in, the window grows or shrinks with its top edge in place
     /// Pages start below the window buttons
@@ -146,7 +147,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         guard page != .working else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.beginSheetModal(for: window) { [weak self] r in
             if r == .OK { self?.open(panel.urls) }
         }
@@ -228,6 +229,8 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         refuseTimer?.invalidate()
         emptyModel.refused = DropModel.Refusal(title: problem.title, hint: problem.hint)
         emptyModel.refusals += 1
+        // felt on the trackpad while the files are still held over the window
+        if hold { NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now) }
         NSAccessibility.post(element: window, notification: .announcementRequested,
                              userInfo: [.announcement: problem.title, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         if !hold { clearRefused(after: 3) }
@@ -278,13 +281,17 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
             return
         }
         guard !made.isEmpty else { reset(); return }
-        let done = DonePage(outputs: made)
+        // from a folder only part may have been converted: then no comparison
+        let comparable = job.action.hasPrefix("arc.pack") || !job.files.contains(where: Kinds.isFolder)
+        let done = DonePage(outputs: made, before: comparable ? job.files.reduce(0) { $0 + FileHeader.size(of: $1) } : 0)
         NSAccessibility.post(element: window, notification: .announcementRequested,
                              userInfo: [.announcement: L("Fertig", "Done"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         done.onReveal = { NSWorkspace.shared.activateFileViewerSelecting(made) }
         done.onDone = { [weak self] in self?.reset() }
         go(to: done, .done)
-        front()
+        // don't pull the window to the front while working in another app, or when Finder just showed the result
+        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+        else if !Settings.revealAfter { front() }
     }
 
     private func reopen(_ files: [URL]) {
@@ -307,7 +314,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
 // MARK: - Drop target
 
-/// Whole window accepts drops; while dragging, an accent outline like Finder's drop highlight
+/// Whole window accepts drops
 final class Stage: NSView {
     var accepts: ([URL]) -> Bool = { _ in false }
     var refused: ([URL]) -> Void = { _ in }
@@ -386,8 +393,6 @@ final class Stage: NSView {
     }
 }
 
-/// While droppable files are over the window, an accent ring runs along the window edge
-/// (outside the window buttons, like the ring around a Finder window's content)
 /// Images and other files dragged or copied from a browser: fetched into a temporary folder, so they can be converted
 /// without downloading them first
 enum Incoming {
@@ -459,61 +464,11 @@ enum Incoming {
     }
 }
 
+/// Tells the empty page while droppable files are over the window (the logo turns blue, no frame around the window)
 final class Highlight: NSView {
-    /// corner radius of a window without a toolbar
-    static let windowRadius: CGFloat = 17
-    private static let line: CGFloat = 3
-
     var changed: (Bool) -> Void = { _ in }
-    var isOn = false { didSet { if isOn != oldValue { changed(isOn); update() } } }
-    private let ring = CAShapeLayer()
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        ring.fillColor = nil
-        ring.lineWidth = Self.line
-        ring.opacity = 0
-        layer?.addSublayer(ring)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
+    var isOn = false { didSet { if isOn != oldValue { changed(isOn) } } }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        let half = Self.line / 2
-        let r = Self.windowRadius - half
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        ring.frame = bounds
-        ring.path = bounds.width > 4 * r && bounds.height > 4 * r
-            ? CGPath(roundedRect: bounds.insetBy(dx: half, dy: half), cornerWidth: r, cornerHeight: r, transform: nil) : nil
-        CATransaction.commit()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        tint()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        tint()
-    }
-
-    private func tint() {
-        effectiveAppearance.performAsCurrentDrawingAppearance { ring.strokeColor = NSColor.controlAccentColor.cgColor }
-    }
-
-    private func update() {
-        tint()
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(isOn ? 0.12 : 0.2)
-        ring.opacity = isOn ? 1 : 0
-        CATransaction.commit()
-    }
 }
 
 // MARK: - Pages
@@ -545,16 +500,16 @@ private struct EmptyState: View {
             HStack(spacing: 12) {
                 ZStack {
                     Logo().foregroundStyle(Logo.gray).opacity(on ? 0 : 1)
-                    Logo().foregroundStyle(Logo.colors).opacity(on ? 1 : 0)
+                    Logo().foregroundStyle(Color.accentColor).opacity(on ? 1 : 0)
                 }
                 .frame(width: 48, height: 48)
                 .modifier(Shake(phase: reduceMotion ? 0 : CGFloat(model.refusals)))
-                .animation(reduceMotion ? nil : .linear(duration: 0.4), value: model.refusals)
+                .animation(reduceMotion ? nil : .linear(duration: 0.45), value: model.refusals)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(refused?.title ?? L("Dateien zum Umwandeln hier ablegen", "Drop Files Here to Convert"))
                         .font(.system(size: NSFont.systemFontSize, weight: .bold))
-                    Text(refused?.hint ?? L("Bilder, Videos, Audio, PDFs und Dokumente", "Images, videos, audio, PDFs and documents"))
+                    Text(refused?.hint ?? L("Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders"))
                         .font(.system(size: NSFont.smallSystemFontSize))
                         .foregroundStyle(.secondary)
                 }
@@ -565,7 +520,7 @@ private struct EmptyState: View {
             HStack {
                 Spacer()
                 Button(action: choose) { Text(L("Öffnen", "Open")).frame(minWidth: 68) }
-                    .controlSize(.large)
+                    .controlSize(.regular)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -576,7 +531,7 @@ private struct EmptyState: View {
     }
 }
 
-/// Side-to-side shake, one per step of `phase`
+/// Side-to-side shake that dies down, one per step of `phase`, like the login window on a wrong password
 private struct Shake: GeometryEffect {
     var phase: CGFloat
     var animatableData: CGFloat {
@@ -584,18 +539,15 @@ private struct Shake: GeometryEffect {
         set { phase = newValue }
     }
     func effectValue(size: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: 5 * sin(phase * .pi * 6), y: 0))
+        let t = phase - phase.rounded(.down)
+        return ProjectionTransform(CGAffineTransform(translationX: 8 * (1 - t) * sin(t * .pi * 6), y: 0))
     }
 }
 
 /// The app icon's motif (pixel columns and half circle), flat in the current foreground style
 private struct Logo: View {
-    /// colors of the app icon, light blue at the top to dark blue at the bottom
-    /// the same top-to-bottom shading without color, for the idle window
+    /// top-to-bottom shading without color for the idle window; while files are dragged over it, the accent color
     static let gray = LinearGradient(colors: [Color.primary.opacity(0.34), Color.primary.opacity(0.2)], startPoint: .top, endPoint: .bottom)
-    static let colors = LinearGradient(colors: [Color(red: 0.66, green: 0.86, blue: 1), Color(red: 0.32, green: 0.68, blue: 1),
-                                                Color(red: 0.10, green: 0.33, blue: 0.84)],
-                                       startPoint: .top, endPoint: .bottom)
     var body: some View { LogoShape().accessibilityHidden(true) }
 }
 
@@ -673,12 +625,15 @@ final class DonePage: NSStackView {
     var onReveal: () -> Void = {}
     var onDone: () -> Void = {}
 
-    init(outputs: [URL]) {
-        let bytes = outputs.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    /// `before`: size of the original files, shown as "4.1 MB → 1.2 MB" so it's clear what changed
+    init(outputs: [URL], before: Int = 0) {
+        let bytes = outputs.reduce(0) { $0 + FileHeader.size(of: $1) }
+        var size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        let old = ByteCountFormatter.string(fromByteCount: Int64(before), countStyle: .file)
+        if before > 0, old != size { size = old + " → " + size }
         let header = FileHeader(files: outputs,
                                 title: outputs.count == 1 ? outputs[0].lastPathComponent : L("\(outputs.count) Dateien", "\(outputs.count) Files"),
-                                subtitle: L("Fertig", "Done") + " – " + size)
+                                subtitle: L("Fertig", "Done") + " · " + size)
         super.init(frame: .zero)
 
         header.dragFiles = outputs
@@ -709,9 +664,9 @@ final class DonePage: NSStackView {
     @objc private func donePressed() { onDone() }
 }
 
-/// Buttons at the bottom of a page: large, rounded like the buttons in current macOS alerts
+/// Buttons at the bottom of a page: regular size like the pop-up menus above them, as in Finder dialogs
 func ActionButton(_ title: String, _ target: AnyObject, _ action: Selector) -> NSButton {
     let b = KeyButton(title: title, target: target, action: action)
-    b.controlSize = .large
+    b.controlSize = .regular
     return b
 }

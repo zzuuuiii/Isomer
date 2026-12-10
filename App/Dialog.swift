@@ -1,22 +1,32 @@
+import AVFoundation
 import Cocoa
+import PDFKit
 import UniformTypeIdentifiers
 
 final class ConvertDialog: NSObject, NSWindowDelegate {
-    /// media = videos and audio mixed (everything becomes audio), merge = images and PDFs mixed
-    enum Mode: String { case image, video, audio, media, pdf, document, merge }
+    /// media = videos and audio mixed (everything becomes audio), merge = images and PDFs mixed,
+    /// pack = folders with nothing to convert inside (only packing)
+    /// photosVideos = photos and videos together (made playable everywhere),
+    /// pack = folders with nothing to convert inside, and selections of different kinds (only packing)
+    enum Mode: String { case image, video, audio, media, pdf, document, merge, sheet, slides, archive, pack, photosVideos }
 
+    /// The selection as it came in (folders included)
     let files: [URL]
+    /// What gets converted: the selection with folders replaced by the files inside
+    private let contents: [URL]
+    private let hasFolder: Bool
     let mode: Mode
     private let done: (String?) -> Void
     private var window: NSWindow!
     private var main: NSPopUpButton!
     private var size: NSPopUpButton?
-    private var small: NSButton?
     private var strip: NSButton?
     private var mute: NSButton?
     private var pages: NSTextField?
     private var pagesRow: NSGridRow?
     private var ok: NSButton!
+    /// last size step per kind, only while the app runs: a small size shouldn't silently stick for the next photos
+    private static var lastSize: [String: String] = [:]
     private var stack: NSStackView!
     private var answered = false
     /// true: lives inside the app window (opened directly), which stays open on Cancel and Convert
@@ -28,14 +38,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Why the selection can't be converted: short title, an explanation for alerts and a one-line hint for the app window,
     /// nil if everything fits
     static func problem(_ urls: [URL]) -> (title: String, detail: String, hint: String)? {
-        let what = L("Isomer wandelt Bilder, Videos, Audio, PDFs, Dokumente und E-Books um.",
-                     "Isomer converts images, videos, audio, PDFs, documents, and e-books.")
-        let folders = urls.filter { $0.hasDirectoryPath && !((try? $0.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false) }
-        if !folders.isEmpty {
-            return (L("Ordner lassen sich nicht umwandeln", "Folders can’t be converted"),
-                    L("Zum Packen gibt es im Finder „Komprimieren“.", "To zip them, use “Compress” in Finder."),
-                    L("Lege die Dateien aus dem Ordner ab", "Drop the files inside instead"))
-        }
+        let what = L("Isomer wandelt Bilder, Videos, Audio, PDFs, Dokumente, E-Books, Tabellen, Präsentationen und Archive um.",
+                     "Isomer converts images, videos, audio, PDFs, documents, e-books, spreadsheets, presentations, and archives.")
+        // folders can always be packed, and what's inside them converted if it fits together
+        if urls.contains(where: Kinds.isFolder) { return nil }
+        // several files of any kind can always be packed into one archive
+        if urls.count > 1, mode(for: Set(urls.map(Kinds.kind))) == nil { return nil }
         let unknown = urls.filter { Kinds.kind($0) == .other }
         if !unknown.isEmpty {
             let exts = Set(unknown.map { $0.pathExtension.uppercased() })
@@ -46,21 +54,28 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 title = unknown.count == 1 ? L("Dieses Format wird nicht unterstützt", "This format isn’t supported")
                                            : L("Diese Formate werden nicht unterstützt", "These formats aren’t supported")
             }
-            return (title, what, L("Möglich sind Bilder, Videos, Audio, PDFs und Dokumente", "Images, videos, audio, PDFs and documents work"))
+            return (title, what, L("Möglich sind Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders work"))
         }
-        if mode(for: Set(urls.map(Kinds.kind))) == nil {
-            return (L("Eine Dateiart nach der anderen", "One Kind at a Time"),
-                    L("Diese Dateien lassen sich nicht zusammen umwandeln. Wähle Dateien einer Art aus: Bilder, Videos und Audio, PDFs oder Dokumente.",
-                      "These files can’t be converted together. Select files of one kind: images, video and audio, PDFs, or documents."),
-                    L("Diese Dateien lassen sich nicht zusammen umwandeln", "These files can’t be converted together"))
+        // Pages, Numbers and Keynote files (and Office files through them) need the app
+        let apps = Set(urls.compactMap { u -> Converter.IWork? in
+            let a = Converter.IWork.handling(u)
+            return a == .pages && Kinds.norm(u) != "pages" ? nil : a
+        })
+        if let missing = apps.first(where: { $0.installed == nil }) {
+            return (L("Dafür braucht es \(missing.name)", "This needs \(missing.name)"),
+                    L("\(missing.name) ist kostenlos im App Store. Isomer wandelt die Dateien dann mit \(missing.name) um.",
+                      "\(missing.name) is free on the App Store. Isomer then converts the files with \(missing.name)."),
+                    L("\(missing.name) ist kostenlos im App Store", "\(missing.name) is free on the App Store"))
         }
         return nil
     }
 
     private static func mode(for kinds: Set<FileKind>) -> Mode? {
         if kinds.count > 1 {
-            if kinds.isSubset(of: [.image, .pdf]) { return .merge }
+            // pages of all kinds become one PDF: pictures, PDFs, Word, spreadsheets, presentations
+            if kinds.isSubset(of: [.image, .pdf, .document, .sheet, .slides]) { return .merge }
             if kinds.isSubset(of: [.video, .audio]) { return .media }
+            if kinds == [.image, .video] { return .photosVideos }
             return nil
         }
         switch kinds.first {
@@ -69,15 +84,44 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .audio: return .audio
         case .pdf: return .pdf
         case .document: return .document
+        case .sheet: return .sheet
+        case .slides: return .slides
+        case .archive: return .archive
         default: return nil
         }
     }
 
     /// nil if there is nothing to convert for the selection (reason: `problem`)
     init?(files urls: [URL], in host: NSWindow? = nil, done: @escaping (String?) -> Void) {
-        guard !urls.isEmpty, Self.problem(urls) == nil, let m = Self.mode(for: Set(urls.map(Kinds.kind))) else { return nil }
-        mode = m
+        guard !urls.isEmpty, Self.problem(urls) == nil else { return nil }
         files = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        hasFolder = files.contains(where: Kinds.isFolder)
+        if hasFolder {
+            // a folder is only converted when it mainly holds one kind of file (photos, music, scans);
+            // anything else (projects, downloads, mixed folders) is packed instead
+            let all = Kinds.expand(files)
+            let known = all.filter { Kinds.kind($0) != .other }
+            let counts = Dictionary(grouping: known, by: Kinds.kind).mapValues(\.count)
+            var m: Mode?
+            var inside: [URL] = []
+            if let top = counts.max(by: { $0.value < $1.value }), top.value * 10 >= all.count * 8, let tm = Self.mode(for: [top.key]) {
+                m = tm
+                inside = known.filter { Kinds.kind($0) == top.key }
+            } else if let p = counts[.image], let v = counts[.video], (p + v) * 10 >= all.count * 8 {
+                // camera roll exports: photos and videos
+                m = .photosVideos
+                inside = known.filter { [.image, .video].contains(Kinds.kind($0)) }
+            }
+            var m2 = m ?? .pack
+            // spreadsheets or presentations without Numbers or Keynote: only packing
+            if [.sheet, .slides].contains(m2), inside.contains(where: { Converter.IWork.handling($0)?.installed == nil }) { m2 = .pack }
+            mode = m2
+            contents = m2 == .pack ? [] : inside
+        } else {
+            let m = Self.mode(for: Set(urls.map(Kinds.kind)))
+            mode = m ?? .pack
+            contents = m == nil ? [] : files
+        }
         self.done = done
         adopted = host != nil
         super.init()
@@ -87,20 +131,20 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     // MARK: Layout
 
-    private var multi: Bool { files.count > 1 }
-    private var exts: Set<String> { Set(files.map(Kinds.norm)) }
+    /// several files to convert (decides "one PDF each" and similar)
+    private var multi: Bool { contents.count > 1 }
+    private var exts: Set<String> { Set(contents.map(Kinds.norm)) }
     private var single: String? { exts.count == 1 ? exts.first : nil }
-
-    private func unchanged() -> (String, String) {
-        return ("same", L("Unverändert", "Unchanged"))
-    }
 
     /// Target formats without the format the files already have
     private func targets(_ list: [(String, String)]) -> [(String, String)] {
         list.filter { $0.0 == "-" || $0.0 == "#" || $0.0 != single }
     }
 
-    static let audioTargets = [("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("flac", "FLAC"), ("aiff", "AIFF"), ("opus", "Opus")]
+    /// common formats first, rare ones after a line
+    static let audioTargets = [("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("-", ""), ("flac", "FLAC"), ("aiff", "AIFF"), ("opus", "Opus"),
+                               ("alac", "Apple Lossless"), ("m4r", L("iPhone-Klingelton", "iPhone Ringtone"))]
+    static let packTargets = [("pack:zip", "ZIP"), ("pack:7z", "7z"), ("pack:tgz", "TAR.GZ")]
 
     private func build() {
         let grid = NSGridView()
@@ -127,54 +171,54 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .image:
             // SVG can only be read, so there is no "Unchanged"
             let readOnly = !exts.isDisjoint(with: Kinds.readOnly)
-            var list = (readOnly ? [] : [unchanged(), ("-", "")]) + targets([("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", "ICO")])
-            list += [("-", ""), ("pdf", multi ? L("PDF (je Bild eine)", "PDF (one per image)") : "PDF")]
+            var list = [("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("pdf", multi ? L("PDF (je Bild eine)", "PDF (one per image)") : "PDF")]
+            if multi { list.append(("merge", L("PDF (alle in einer)", "PDF (all in one)"))) }
             // animated GIFs are usually wanted as a video
             if exts == ["gif"] { list.append(("mp4", L("Video (MP4)", "Video (MP4)"))) }
-            if multi { list.append(("merge", L("PDF (alle in einer)", "PDF (all in one)"))) }
+            list += [("-", ""), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", L("ICO (Symbol)", "ICO (Icon)"))]
             main = popup(list, fallback: single == "jpg" || readOnly ? "png" : "jpg")
             _ = row("Format:", main)
-            let s = popup([("", "Original"), ("-", ""), ("max3840", "4K"), ("max1920", "Full HD"), ("max1280", "1280 px"),
-                           ("max640", "640 px"), ("-", ""), ("scale50", L("Halb so groß", "Half size")), ("scale25", L("Ein Viertel", "Quarter size"))], remember: false)
+            let s = popup([], remember: false)
+            s.action = #selector(sizeChanged)
             size = s
             _ = row(L("Größe:", "Size:"), s)
-            small = check(L("Dateigröße verringern", "Reduce file size"))
             strip = check(L("Ort und Kameradaten entfernen", "Remove location and camera data"))
             strip?.toolTip = L("Entfernt Aufnahmeort, Kamera und Datum aus der Datei", "Removes where, when and with which camera it was taken")
 
         case .video:
-            let list = [unchanged(), ("-", "")] + targets([("mp4", "MP4"), ("mov", "MOV"), ("mkv", "MKV"), ("webm", "WebM"), ("gif", "GIF")])
-                + [("-", ""), ("#", L("Nur Ton", "Audio only"))] + Self.audioTargets
+            let list = [("mp4", "MP4"), ("mov", "MOV"), ("gif", "GIF"), ("-", ""), ("mkv", "MKV"), ("webm", "WebM"),
+                        ("-", ""), ("#", L("Nur Ton", "Audio only")), ("mp3", "MP3"), ("m4a", "M4A")]
             main = popup(list, fallback: single == "mp4" ? "mov" : "mp4")
             _ = row("Format:", main)
-            let s = popup([("", "Original"), ("-", ""), ("1080", "Full HD"), ("720", "720p"), ("480", "480p")], remember: false)
+            let s = popup([], remember: false)
+            s.action = #selector(sizeChanged)
             size = s
             _ = row(L("Größe:", "Size:"), s)
-            small = check(L("Dateigröße verringern", "Reduce file size"))
             mute = check(L("Ton entfernen", "Remove sound"))
 
         case .audio:
-            let list = [unchanged(), ("-", "")] + targets(Self.audioTargets)
-            main = popup(list, fallback: single == "mp3" ? "m4a" : "mp3")
+            // the expected size stands in each format item
+            main = popup(targets(Self.audioTargets), fallback: single == "mp3" ? "m4a" : "mp3")
             _ = row("Format:", main)
-            small = check(L("Dateigröße verringern", "Reduce file size"))
 
         case .media:
             // Videos and audio together: everything becomes audio in the chosen format
             let list = [("#", L("Nur Ton", "Audio only"))] + Self.audioTargets
             main = popup(list, fallback: "mp3")
             _ = row("Format:", main)
-            small = check(L("Dateigröße verringern", "Reduce file size"))
 
         case .pdf:
             var list: [(String, String)] = [("compress", L("Verkleinern", "Make smaller")), ("compress2", L("Stark verkleinern", "Make much smaller")), ("-", ""),
-                                            ("split", L("Seiten einzeln speichern", "Save pages separately")), ("halves", L("In zwei Hälften teilen", "Split into two halves")),
-                                            ("pick", L("Seiten auswählen", "Choose pages")), ("-", ""),
-                                            ("rotateR", L("Nach rechts drehen", "Rotate right")), ("rotateL", L("Nach links drehen", "Rotate left"))]
+                                            ("split", L("Seiten einzeln speichern", "Save pages separately")), ("pick", L("Seiten auswählen", "Choose pages"))]
             if multi { list.append(("merge", L("Zusammenfügen", "Merge"))) }
-            list += [("-", ""), ("jpg", L("In JPEG umwandeln", "Convert to JPEG")), ("png", L("In PNG umwandeln", "Convert to PNG")),
-                     ("docx", L("In Word umwandeln", "Convert to Word")), ("txt", L("In Text umwandeln", "Convert to Text"))]
-            main = popup(list, fallback: "compress")
+            list += [("-", ""), ("rotateR", L("Nach rechts drehen", "Rotate right")), ("rotateL", L("Nach links drehen", "Rotate left")),
+                     ("-", ""), ("jpg", L("In Bilder umwandeln", "Convert to Images")), ("docx", L("In Word umwandeln", "Convert to Word")),
+                     ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
+            // protected PDFs can lose their password, the others get one
+            let locked = (contents.isEmpty ? files : contents).map { PDFDocument(url: $0)?.isEncrypted == true }
+            if locked.contains(false) { list.append(("lock", L("Mit Passwort schützen", "Protect with Password"))) }
+            if locked.contains(true) { list.append(("unlock", L("Passwort entfernen", "Remove Password"))) }
+            main = popup(list, fallback: locked.contains(false) ? "compress" : "unlock")
             _ = row(L("Aktion:", "Action:"), main)
             let f = NSTextField(string: "")
             f.placeholderString = L("z. B. 1-3, 5, 8-", "e.g. 1-3, 5, 8-")
@@ -183,13 +227,57 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             pagesRow = row(L("Seiten:", "Pages:"), f)
 
         case .document:
-            main = popup(targets([("pdf", "PDF"), ("docx", "Word"), ("odt", "OpenDocument"), ("rtf", "RTF"), ("txt", L("Text", "Plain Text")), ("html", "HTML"),
-                                   ("-", ""), ("epub", L("E-Book (EPUB)", "E-Book (EPUB)"))]), fallback: "pdf")
+            var list = targets([("pdf", "PDF"), ("docx", "Word"), ("txt", L("Text", "Plain Text")),
+                                ("-", ""), ("odt", "OpenDocument"), ("rtf", "RTF"), ("html", "HTML"), ("epub", L("E-Book (EPUB)", "E-Book (EPUB)")),
+                                ("mobi", "Kindle (MOBI)"), ("fb2", "FictionBook (FB2)")])
+            // Pages opens Word, RTF and text
+            if Converter.IWork.pages.installed != nil, exts.isSubset(of: ["docx", "doc", "rtf", "txt", "text"]) { list.append(("pages", "Pages")) }
+            main = popup(list, fallback: "pdf")
             _ = row("Format:", main)
 
-        case .merge:
-            main = popup([("merge", L("Zu einer PDF zusammenfügen", "Merge into one PDF"))], remember: false)
+        case .sheet:
+            main = popup(targets([("pdf", "PDF"), ("xlsx", "Excel"), ("csv", "CSV"), ("numbers", "Numbers")]), fallback: "pdf")
+            _ = row("Format:", main)
+
+        case .slides:
+            main = popup(targets([("pdf", "PDF"), ("pptx", "PowerPoint"), ("key", "Keynote"), ("-", ""),
+                                  ("jpg", L("Bilder (JPEG)", "Images (JPEG)")), ("png", L("Bilder (PNG)", "Images (PNG)"))]), fallback: "pdf")
+            _ = row("Format:", main)
+
+        case .archive:
+            main = popup([("unpack", L("Entpacken", "Unpack")), ("-", "")] + targets([("zip", L("In ZIP umwandeln", "Convert to ZIP")),
+                          ("7z", L("In 7z umwandeln", "Convert to 7z")), ("tgz", L("In TAR.GZ umwandeln", "Convert to TAR.GZ")), ("-", ""),
+                          ("tar", L("In TAR umwandeln", "Convert to TAR")), ("txz", L("In TAR.XZ umwandeln", "Convert to TAR.XZ")),
+                          ("tbz2", L("In TAR.BZ2 umwandeln", "Convert to TAR.BZ2"))]), fallback: "unpack")
             _ = row(L("Aktion:", "Action:"), main)
+
+        case .pack:
+            main = popup(Self.packTargets, fallback: "pack:zip")
+            _ = row("Format:", main)
+            labelPack()
+
+        case .merge:
+            main = popup([("merge", L("Zu einer PDF zusammenfügen", "Merge into one PDF")), ("each", L("Je eine PDF", "One PDF Each"))], fallback: "merge")
+            _ = row(L("Aktion:", "Action:"), main)
+
+        case .photosVideos:
+            main = popup([("compat", L("JPEG und MP4", "JPEG and MP4"))], remember: false)
+            _ = row("Format:", main)
+            main.toolTip = L("Fotos werden JPEG, Videos MP4: lässt sich überall öffnen", "Photos become JPEG, videos MP4: opens everywhere")
+        }
+        labelFormats()
+        // folders and several files can also be packed as they are
+        if hasFolder || files.count > 1, mode != .pack, let menu = main.menu {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem.sectionHeader(title: hasFolder ? L("Ordner packen", "Archive Folder") : L("Packen", "Archive")))
+            for (id, title) in Self.packTargets {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = id
+                menu.addItem(item)
+            }
+            labelPack()
+            if Settings.rememberChoice, let saved = defaults.string(forKey: "letzte.\(mode.rawValue)"), saved.hasPrefix("pack:"),
+               let i = main.itemArray.firstIndex(where: { $0.representedObject as? String == saved }) { main.selectItem(at: i) }
         }
         grid.column(at: 0).xPlacement = .trailing
         grid.column(at: 1).xPlacement = .fill
@@ -225,7 +313,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             window.backgroundColor = Settings.windowBackground
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            window.title = multi ? L("\(files.count) Dateien umwandeln", "Convert \(files.count) Files") : L("Umwandeln", "Convert")
+            window.title = "Isomer"
             window.contentView = stack
             window.isReleasedWhenClosed = false
             window.animationBehavior = .documentWindow
@@ -257,18 +345,34 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     private func header() -> NSView {
+        if hasFolder {
+            // folder: what's inside that will be converted, e.g. "Folder · 23 Images · 40 MB", or its whole size when packing
+            let folders = files.allSatisfy(Kinds.isFolder)
+            let title = files.count == 1 ? files[0].lastPathComponent
+                : folders ? L("\(files.count) Ordner", "\(files.count) Folders") : L("\(files.count) Objekte", "\(files.count) Items")
+            var parts = [files.count == 1 ? typeName(files[0]) : nil]
+            if mode != .pack {
+                parts.append(contents.count == 1 ? L("1 Datei", "1 File") : "\(contents.count) \(countNoun)")
+                let bytes = contents.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+                parts.append(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+            } else {
+                parts.append(ByteCountFormatter.string(fromByteCount: Int64(packFacts.reduce(0) { $0 + $1.1 }), countStyle: .file))
+            }
+            return FileHeader(files: files, title: title, subtitle: parts.compactMap { $0 }.joined(separator: " · "))
+        }
         let bytes = files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         // for multiple files, the contained formats, so it's clear what is selected
-        let type = multi ? formats : typeName(files[0])
-        return FileHeader(files: files, title: multi ? "\(files.count) \(countNoun)" : files[0].lastPathComponent,
-                          subtitle: [type, sizeText].compactMap { $0 }.joined(separator: " – "))
+        let several = files.count > 1
+        let type = several ? formats : typeName(files[0])
+        return FileHeader(files: files, title: several ? "\(files.count) \(countNoun)" : files[0].lastPathComponent,
+                          subtitle: [type, sizeText].compactMap { $0 }.joined(separator: " · "))
     }
 
     /// "JPEG, PNG" or "MP4, MP3" in selection order
     private var formats: String {
         var seen: [String] = []
-        for f in files { let e = Kinds.norm(f).uppercased(); if !seen.contains(e) { seen.append(e) } }
+        for f in files { let e = Kinds.norm(f) == "jpg" ? "JPEG" : Kinds.norm(f).uppercased(); if !seen.contains(e) { seen.append(e) } }
         return seen.count > 4 ? seen.prefix(3).joined(separator: ", ") + " …" : seen.joined(separator: ", ")
     }
 
@@ -279,7 +383,10 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .audio: L("Audiodateien", "Audio Files")
         case .pdf: "PDFs"
         case .document: L("Dokumente", "Documents")
-        case .media, .merge: L("Dateien", "Files")
+        case .sheet: L("Tabellen", "Spreadsheets")
+        case .slides: L("Präsentationen", "Presentations")
+        case .archive: L("Archive", "Archives")
+        case .media, .merge, .pack, .photosVideos: L("Dateien", "Files")
         }
     }
 
@@ -298,9 +405,11 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 item.representedObject = id
                 p.menu?.addItem(item)
+                if remember { names[id] = title }
             }
         }
-        let saved = remember && Settings.rememberChoice ? defaults.string(forKey: "letzte.\(mode.rawValue)") : nil
+        // never preselect the format the files already have: that would only show "Already JPEG."
+        let saved = remember && Settings.rememberChoice ? defaults.string(forKey: "letzte.\(mode.rawValue)").flatMap { $0 == single ? nil : $0 } : nil
         for id in [saved, fallback].compactMap({ $0 }) {
             if let i = p.itemArray.firstIndex(where: { $0.representedObject as? String == id }) { p.selectItem(at: i); break }
         }
@@ -319,18 +428,37 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     private func update() {
         let m = id(main)
+        // the button says what happens
+        ok.title = m.hasPrefix("pack:") ? L("Packen", "Archive") : m == "unpack" ? L("Entpacken", "Unpack") : L("Umwandeln", "Convert")
+        if m.hasPrefix("pack:") || mode == .pack {
+            for c in [size as NSControl?, strip, mute] { c?.isEnabled = false }
+            if pagesRow?.isHidden == false { pagesRow?.isHidden = true; resize() }
+            ok.isEnabled = true
+            return
+        }
+        // nothing would change (same format, same size): nothing to convert
+        var already = false
         switch mode {
         case .image:
-            let pdf = m == "pdf" || m == "merge" || m == "mp4" || m == "ico"   // formats without size and compression choices
-            for c in [size as NSControl?, small, strip] { c?.isEnabled = !pdf }
-            ok.isEnabled = pdf || m != "same" || !id(size).isEmpty || on(small) || on(strip)
+            let fixed = ["pdf", "merge", "mp4", "ico"].contains(m)   // no size choice
+            setSizes(fixed ? [("", m == "ico" ? "256 × 256" : L("Originalgröße", "Actual Size"))] : imageSizes(m), keepOriginal: m != single || on(strip))
+            size?.isEnabled = !fixed
+            strip?.isEnabled = !fixed
+            already = m == single && id(size).isEmpty && !on(strip)
         case .video:
-            let other = Self.audioTargets.map(\.0).contains(m) || m == "gif"
-            for c in [size as NSControl?, small, mute] { c?.isEnabled = !other }
-            ok.isEnabled = other || m != "same" || !id(size).isEmpty || on(small) || on(mute)
+            if Self.audioOnly.contains(m) {
+                setSizes([("", total { audioBytes($0, m) }.map(about) ?? L("Originalgröße", "Actual Size"))])
+            } else if m == "gif" {
+                setSizes([("", L("Automatisch", "Automatic"))])
+            } else {
+                setSizes(videoSizes(m), keepOriginal: m != single || on(mute))
+            }
+            let other = Self.audioOnly.contains(m) || m == "gif"
+            size?.isEnabled = !other
+            mute?.isEnabled = !other
+            already = m == single && id(size).isEmpty && !on(mute)
         case .audio, .media:
-            small?.isEnabled = !["wav", "flac", "aiff"].contains(m)
-            ok.isEnabled = m != "same" || on(small)
+            already = m == single
         case .pdf:
             let pick = m == "pick"
             if pagesRow?.isHidden != !pick {
@@ -339,9 +467,195 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 resize()
             }
             ok.isEnabled = !pick || !(pages?.stringValue.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
-        case .document, .merge:
-            ok.isEnabled = true
+            return
+        case .document, .merge, .sheet, .slides, .archive, .pack, .photosVideos:
+            break
         }
+        ok.isEnabled = !already
+    }
+
+    // MARK: Expected sizes
+
+    private static let audioOnly: Set<String> = ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
+    /// Format names as in the menu, before the size is added
+    private var names: [String: String] = [:]
+
+    /// What is known about each file, for the sizes in the menus (empty for very many files)
+    private struct Facts { var ext = "", bytes = 0.0, w = 0.0, h = 0.0, seconds = 0.0 }
+    private lazy var facts: [Facts] = contents.count > 100 ? [] : contents.map { url in
+        var f = Facts(ext: Kinds.norm(url), bytes: Double(FileHeader.size(of: url)))
+        switch Kinds.kind(url) {
+        case .image:
+            if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+                f.w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+                f.h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+            }
+        case .video, .audio:
+            (f.seconds, f.w, f.h) = Self.media(url)
+        default: break
+        }
+        return f
+    }
+
+    /// Duration and picture size; zero for files AVFoundation can't read (MKV, WebM, ...)
+    private static func media(_ url: URL) -> (Double, Double, Double) {
+        final class Box: @unchecked Sendable { var v = (0.0, 0.0, 0.0) }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        let asset = AVURLAsset(url: url)
+        Task.detached {
+            defer { done.signal() }
+            guard let d = try? await asset.load(.duration), d.seconds.isFinite else { return }
+            var w = 0.0, h = 0.0
+            if let t = try? await asset.loadTracks(withMediaType: .video).first,
+               let v = try? await t.load(.naturalSize, .preferredTransform) {
+                let r = CGRect(origin: .zero, size: v.0).applying(v.1)
+                w = abs(r.width); h = abs(r.height)
+            }
+            box.v = (d.seconds, w, h)
+        }
+        _ = done.wait(timeout: .now() + 2)
+        return box.v
+    }
+
+    /// Sum over all files, nil if one can't be estimated
+    private func total(_ each: (Facts) -> Double?) -> Double? {
+        guard !facts.isEmpty else { return nil }
+        var sum = 0.0
+        for f in facts { guard let b = each(f) else { return nil }; sum += b }
+        return sum
+    }
+
+    /// "about 3.7 MB"
+    private func about(_ bytes: Double) -> String {
+        let s = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        return L("ca. \(s)", "about \(s)")
+    }
+
+    /// "Medium (about 610 KB)", as Mail shows the image size
+    private func titled(_ name: String, _ bytes: Double?) -> String {
+        bytes.map { "\(name) (\(about($0)))" } ?? name
+    }
+
+    /// Bytes per pixel at full size and when made smaller (smaller steps also save a little harder)
+    private static let perPixel: [String: (Double, Double)] = ["jpg": (0.30, 0.22), "heic": (0.16, 0.12), "webp": (0.10, 0.07), "avif": (0.13, 0.10),
+                                                                "png": (1.6, 1.6), "tiff": (3, 3), "gif": (0.5, 0.5)]
+    private static let lossy: Set<String> = ["jpg", "heic", "webp", "avif"]
+
+    private func imageBytes(_ f: Facts, _ fmt: String, _ step: Double?) -> Double? {
+        let long = max(f.w, f.h)
+        guard long > 0, let bpp = Self.perPixel[fmt] else { return nil }
+        let k = min(step ?? long, long) / long, smaller = k < 1
+        let px = f.w * f.h * k * k
+        if fmt == f.ext { return f.bytes * k * k * (smaller && Self.lossy.contains(fmt) ? 0.75 : 1) }
+        let rate = smaller ? bpp.1 : bpp.0
+        // from a lossy original: relative to how strongly it is already compressed (smooth pictures stay small)
+        if let src = Self.perPixel[f.ext], Self.lossy.contains(f.ext) { return min(px * rate, f.bytes * k * k * rate / src.0) }
+        // WebP from PNG, GIF or TIFF stays lossless at full size
+        if fmt == "webp", !smaller { return min(px * 1.2, f.bytes) * 0.75 }
+        if Self.lossy.contains(fmt) { return min(px * rate, f.bytes * k * k) }
+        return px * rate
+    }
+
+    private func imageSizes(_ fmt: String) -> [(String, String)] {
+        let steps: [(String, Double?, String)] = [("", nil, L("Originalgröße", "Actual Size")), ("max1920", 1920, L("Groß", "Large")),
+                                                  ("max1280", 1280, L("Mittel", "Medium")), ("max640", 640, L("Klein", "Small"))]
+        // only steps that make at least one picture smaller
+        let longest = facts.map { max($0.w, $0.h) }.max().flatMap { $0 > 0 ? $0 : nil } ?? .infinity
+        return steps.filter { $0.1 == nil || longest > $0.1! }.map { id, step, name in
+            // for one picture the pixels say how sharp it stays: "Medium (1280 × 960, about 340 KB)"
+            var parts: [String] = []
+            if facts.count == 1, let f = facts.first, longest.isFinite {
+                let k = min(step ?? longest, longest) / longest
+                parts.append("\(Int((f.w * k).rounded())) × \(Int((f.h * k).rounded()))")
+            }
+            if let b = total({ imageBytes($0, fmt, step) }) { parts.append(about(b)) }
+            return (id, parts.isEmpty ? name : "\(name) (\(parts.joined(separator: ", ")))")
+        }
+    }
+
+    private func videoBytes(_ f: Facts, _ step: Double?) -> Double? {
+        let short = min(f.w, f.h)
+        guard short > 0, f.seconds > 0 else { return nil }
+        guard let step, step < short else { return f.bytes }
+        let kbps: Double = (step >= 1080 ? 3000 : step >= 720 ? 1400 : 450) + (on(mute) ? 0 : 128)
+        return min(f.bytes * pow(step / short, 2), kbps * 125 * f.seconds)
+    }
+
+    private func videoSizes(_ fmt: String) -> [(String, String)] {
+        let steps: [(String, Double?, String)] = [("", nil, L("Originalgröße", "Actual Size")), ("1080", 1080, "1080p"), ("720", 720, "720p"), ("480", 480, "480p")]
+        let shortest = facts.map { min($0.w, $0.h) }.max().flatMap { $0 > 0 ? $0 : nil } ?? .infinity
+        return steps.filter { $0.1 == nil || shortest > $0.1! }.map { id, step, name in
+            (id, titled(name, total { videoBytes($0, step) }))
+        }
+    }
+
+    private func audioBytes(_ f: Facts, _ fmt: String) -> Double? {
+        guard f.seconds > 0 else { return nil }
+        if fmt == f.ext { return f.bytes }
+        // uncompressed size: CD quality unless the original is uncompressed or FLAC
+        let pcm = ["wav", "aiff"].contains(f.ext) ? f.bytes : f.ext == "flac" ? f.bytes / 0.55 : 176_400 * f.seconds
+        switch fmt {
+        case "mp3": return 190 * 125 * f.seconds
+        case "m4a": return 256 * 125 * f.seconds
+        case "opus": return 160 * 125 * f.seconds
+        case "m4r": return 256 * 125 * min(f.seconds, 40)
+        case "flac": return pcm * 0.55
+        case "alac": return pcm * 0.6
+        default: return pcm
+        }
+    }
+
+    /// Audio: the size stands right in the format menu
+    private func labelFormats() {
+        guard mode == .audio || mode == .media else { return }
+        for item in main.itemArray {
+            guard let id = item.representedObject as? String, let name = names[id] else { continue }
+            item.title = titled(name, total { audioBytes($0, id) })
+        }
+    }
+
+    /// Every file in the selection with its size, for packing (empty for very many files)
+    private lazy var packFacts: [(String, Int)] = {
+        let all = Kinds.expand(files, limit: 20_000)
+        return all.count >= 20_000 ? [] : all.map { (Kinds.norm($0), FileHeader.size(of: $0)) }
+    }()
+    /// Formats that are compressed already and barely shrink in an archive
+    private static let packed: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "gif", "webp", "avif", "mp4", "mov", "m4v", "mkv", "webm",
+                                              "mp3", "m4a", "aac", "opus", "ogg", "flac", "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "dmg",
+                                              "pdf", "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub", "mobi", "azw", "azw3"]
+
+    /// "ZIP (about 12 MB)"
+    private func labelPack() {
+        guard !packFacts.isEmpty else { return }
+        for item in main.itemArray {
+            guard let id = item.representedObject as? String, id.hasPrefix("pack:"), let name = Self.packTargets.first(where: { $0.0 == id })?.1 else { continue }
+            let other = id == "pack:7z" ? 0.3 : id == "pack:tgz" ? 0.33 : 0.36
+            let bytes = packFacts.reduce(0.0) { $0 + Double($1.1) * (Self.packed.contains($1.0) ? 1 : other) }
+            item.title = titled(name, bytes)
+        }
+    }
+
+    /// The size the user picked; kept while the format changes, even if a format briefly offers no sizes
+    private lazy var chosenSize = Self.lastSize[mode.rawValue] ?? ""
+
+    @objc private func sizeChanged() {
+        chosenSize = id(size)
+        update()
+    }
+
+    /// Fills the size menu. `keepOriginal` false: the format stays, so the actual size would change nothing
+    private func setSizes(_ items: [(String, String)], keepOriginal: Bool = true) {
+        guard let size else { return }
+        size.removeAllItems()
+        for (id, title) in items {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = id
+            item.isEnabled = keepOriginal || !id.isEmpty || items.count == 1
+            size.menu?.addItem(item)
+        }
+        let usable = size.itemArray.filter(\.isEnabled)
+        size.select(usable.first { $0.representedObject as? String == chosenSize } ?? usable.first)
     }
 
     private func resize() {
@@ -358,23 +672,34 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// The action for the converter
     private func action() -> String {
         let m = id(main)
+        if m.hasPrefix("pack:") { return "arc.\(m)" }
         func flags(_ pairs: [(String, Bool)]) -> String { pairs.filter { $0.1 }.map { ";\($0.0)=1" }.joined() }
         switch mode {
         case .image:
             if m == "merge" { return "any.merge" }
             if m == "pdf" { return "img.pdf" }
             if m == "mp4" { return "img.mp4" }
-            return "img.custom:fmt=\(m);size=\(id(size))" + flags([("small", on(small)), ("strip", on(strip))])
+            // a smaller step also saves a little harder (lossy formats only, PNG stays exact)
+            let smaller = !id(size).isEmpty && Self.lossy.contains(m)
+            return "img.custom:fmt=\(m);size=\(id(size))" + flags([("small", smaller), ("strip", on(strip))])
         case .video:
-            return "vid.custom:fmt=\(m);size=\(id(size))" + flags([("small", on(small)), ("mute", on(mute))])
+            return "vid.custom:fmt=\(m);size=\(id(size))" + flags([("small", !id(size).isEmpty), ("mute", on(mute))])
         case .audio, .media:
-            return "aud.custom:fmt=\(m)" + flags([("small", on(small))])
+            return "aud.custom:fmt=\(m)"
         case .pdf:
             if m == "merge" { return "any.merge" }
             if m == "pick" { return "pdf.pick:" + (pages?.stringValue ?? "") }
             return "pdf.\(m)"
         case .document: return "doc.\(m)"
-        case .merge: return "any.merge"
+        case .sheet, .slides: return "app.\(m)"
+        case .archive: return "arc.\(m)"
+        case .pack: return "arc.\(m)"
+        case .merge:
+            // Word, spreadsheets and presentations are turned into PDF pages first
+            let docs = contents.contains { [.document, .sheet, .slides].contains(Kinds.kind($0)) }
+            if m == "each" { return "mix.pdf" }
+            return docs ? "mix.mergepdf" : "any.merge"
+        case .photosVideos: return "mix.compat"
         }
     }
 
@@ -396,7 +721,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         // and switches a moment later, which looks jumpy compared to Apple's windows
         NSApp.activate(ignoringOtherApps: true)
         whenActive { [self] in
-            window.makeKeyAndOrderFront(nil)
+            Activation.bring(window)
             // no blue focus ring on open; only the page field gets the cursor right away
             window.makeFirstResponder(mode == .pdf && id(main) == "pick" ? pages : nil)
         }
@@ -438,14 +763,45 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     private func commit() {
         guard !answered else { return }
         answered = true
-        if Settings.rememberChoice, mode != .merge, id(main) != "same" { defaults.set(id(main), forKey: "letzte.\(mode.rawValue)") }
+        if Settings.rememberChoice, mode != .photosVideos { defaults.set(id(main), forKey: "letzte.\(mode.rawValue)") }
+        if size?.isEnabled == true { Self.lastSize[mode.rawValue] = id(size) }
         let a = action()
-        if !adopted { window.close() }
+        if !adopted { fadeOut() }
         done(a)
     }
 
     @objc private func cancelPressed() {
-        if adopted { dismiss() } else { window.close() }
+        if adopted { dismiss() } else { fadeOut() }
+    }
+
+    /// Cancel from outside, e.g. ⌘U pressed again
+    func cancel() {
+        guard !answered, window.attachedSheet == nil else { return }
+        cancelPressed()
+    }
+
+    /// The window currently in front of the user, to find the dialog ⌘U belongs to
+    var isKey: Bool { !adopted && window.isKeyWindow }
+    /// Already answered or fading out
+    var isClosing: Bool { answered || fading }
+    /// Can be seen on screen (not hidden behind other windows)
+    var isShowing: Bool { window.isVisible && window.occlusionState.contains(.visible) }
+    func bringToFront() { Activation.bring(window) }
+
+    /// Quick fade instead of vanishing at once; the window is closed when it's gone
+    private var fading = false
+    private func fadeOut() {
+        guard !fading else { return }
+        fading = true
+        window.ignoresMouseEvents = true
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.16
+            c.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            window.animator().alphaValue = 0
+        }, completionHandler: { [self] in
+            window.close()
+            window.alphaValue = 1
+        })
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -461,6 +817,12 @@ extension ConvertDialog: NSTextFieldDelegate {
 
 /// File preview with name and a gray line below, as at the top of the "Convert" window
 final class FileHeader: NSStackView {
+    /// Bytes of a file, or of everything inside a folder
+    static func size(of url: URL) -> Int {
+        guard Kinds.isFolder(url) else { return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+        return Kinds.expand([url]).reduce(0) { $0 + size(of: $1) }
+    }
+
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
 
@@ -525,9 +887,9 @@ final class FileHeader: NSStackView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// Multiple files: small, slightly rotated stack of up to three thumbnails with the count, as when dragging in Finder
+/// Multiple files: a small fanned stack of up to three previews, like a stack of photos; the count stands in the title
 final class StackIcon: NSView {
-    private let side: CGFloat = 34
+    private let side: CGFloat = 38
     private var images: [NSImage]
     private let picture = NSImageView()
 
@@ -545,29 +907,14 @@ final class StackIcon: NSView {
             }
         }
         redraw()
-
-        let label = NSTextField(labelWithString: files.count > 99 ? "99+" : "\(files.count)")
-        label.font = .systemFont(ofSize: 10, weight: .semibold)
-        label.textColor = .white
-        label.alignment = .center
-        label.sizeToFit()
-        let w = max(18, label.frame.width + 10)
-        let badge = NSView(frame: NSRect(x: 48 - w, y: 0, width: w, height: 18))
-        badge.wantsLayer = true
-        badge.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        badge.layer?.cornerRadius = 9
-        label.frame = NSRect(x: 0, y: (18 - label.frame.height) / 2, width: w, height: label.frame.height)
-        badge.addSubview(label)
-        addSubview(badge)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(L("\(files.count) Dateien", "\(files.count) files"))
     }
 
-    /// Back image first, each rotated around its own center; the front one is straight
+    /// Back previews first, turned a little to each side around a common point below; the front one is straight
     private func redraw() {
-        let angles: [CGFloat] = images.count == 2 ? [-3, 11] : [-2, 13, -14]
-        let shift: [CGFloat] = images.count == 2 ? [-2, 3] : [0, 4, -4]
+        let angles: [CGFloat] = images.count == 2 ? [0, -8] : [0, 8, -8]
         picture.image = NSImage(size: bounds.size, flipped: false) { [images, side] rect in
             for i in images.indices.reversed() {
                 let img = images[i]
@@ -576,10 +923,10 @@ final class StackIcon: NSView {
                 size = NSSize(width: size.width * scale, height: size.height * scale)
                 NSGraphicsContext.saveGraphicsState()
                 let t = NSAffineTransform()
-                t.translateX(by: rect.midX + shift[i], yBy: rect.midY + 3 + (i == 0 ? -2 : 2))
+                t.translateX(by: rect.midX, yBy: rect.minY + 2)
                 t.rotate(byDegrees: angles[i])
                 t.concat()
-                img.draw(in: NSRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height))
+                img.draw(in: NSRect(x: -size.width / 2, y: (rect.height - 4 - size.height) / 2, width: size.width, height: size.height))
                 NSGraphicsContext.restoreGraphicsState()
             }
             return true

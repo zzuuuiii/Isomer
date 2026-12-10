@@ -10,8 +10,22 @@ B="${BUILD_DIR:-$HOME/Library/Caches/Isomer.noindex}"   # .noindex: keeps the bu
 APP="$B/$NAME.app"
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer \
-  Shared/Kinds.swift App/Convert.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift App/Progress.swift App/AppDelegate.swift App/main.swift -o "$APP/Contents/MacOS/$NAME"
+SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
+         App/Progress.swift App/AppDelegate.swift App/Intents.swift App/main.swift)
+# The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
+# (what Xcode does on its own). Whole-module, so there is a single constant-values file.
+echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery"]' > "$B/protocols.json"
+swiftc -O -wmo -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer "${SOURCES[@]}" -o "$APP/Contents/MacOS/$NAME" \
+  -emit-const-values-path "$B/$NAME.swiftconstvalues" -Xfrontend -const-gather-protocols-file -Xfrontend "$B/protocols.json"
+printf '%s\n' "${SOURCES[@]:a}" > "$B/sources.txt"
+echo "$B/$NAME.swiftconstvalues" > "$B/constvalues.txt"
+xcrun appintentsmetadataprocessor --toolchain-dir "${$(xcrun --find swiftc):h:h:h}" --module-name Isomer \
+  --sdk-root "$(xcrun --show-sdk-path)" --xcode-version "$(xcodebuild -version | awk '/Build version/ {print $3}')" \
+  --platform-family macOS --deployment-target 15.0 --bundle-identifier "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" App/Info.plist)" \
+  --target-triple arm64-apple-macos15.0 --binary-file "$APP/Contents/MacOS/$NAME" --output "$APP/Contents/Resources" \
+  --source-file-list "$B/sources.txt" --swift-const-vals-list "$B/constvalues.txt" \
+  --compile-time-extraction --deployment-aware-processing --force --quiet-warnings 2>&1 | grep -v "^20.. .*appintentsmetadataprocessor" || true
+[[ -f "$APP/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] || { echo "Metadata.appintents missing" >&2; exit 1; }
 cp App/Info.plist "$APP/Contents/Info.plist"
 cp -R App/de.lproj App/en.lproj "$APP/Contents/Resources/"   # German or English, following the system language
 # Icon with light and dark appearance (Icon Composer). Compiling it needs macOS 26 or later, so the compiled icon
@@ -42,6 +56,8 @@ else
   rm -rf "$D"
 fi
 echo "DMG: $B/$NAME.dmg ($(du -h "$B/$NAME.dmg" | cut -f1))"
+# the build copy must not show up as a second "Convert" in Finder
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$APP" 2>/dev/null || true
 [[ "${1:-}" == --no-install ]] && exit 0
 
 pkill -x "$NAME" 2>/dev/null || true
@@ -51,6 +67,15 @@ if [[ -d "/Applications/$NAME.app" ]]; then
   OLD="$A/$NAME-$(date +%H%M%S).app"
   mv "/Applications/$NAME.app" "$OLD"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$OLD" 2>/dev/null || true
+  # only the three newest are kept; older ones go to the Trash (unregistered first, or "Convert" shows up once per copy)
+  for X in "$A"/*.app(Nom[4,-1]); do
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$X" 2>/dev/null || true
+    trash "$X" 2>/dev/null || true
+  done
+  # moving to the Trash registers a copy again
+  for X in ~/.Trash/$NAME*.app(N); do
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$X" 2>/dev/null || true
+  done
 fi
 cp -R "$APP" /Applications/
 LS=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister

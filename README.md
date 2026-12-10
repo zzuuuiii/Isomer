@@ -9,7 +9,7 @@
 
 <p align="center">
   Convert files on your Mac with a right-click.<br>
-  Images, videos, audio, PDFs and documents. Free, no ads, nothing is uploaded.
+  Over 100 formats in one app. Free, without limits, and nothing is uploaded.
 </p>
 
 <p align="center">
@@ -25,22 +25,30 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
-    <img src="docs/window-light.png" width="400" alt="The Convert window with format, size and options">
+    <img src="docs/window-light.png" width="464" alt="The Convert window with format, size and options">
   </picture>
 </p>
 
+## Why Isomer
+
+Most converters cost money, cap the free version at a few files a day, or upload your files to a server. Isomer runs entirely on your Mac and is free and open source. There is no file size limit, no daily quota, no watermark, no ads and no account, and it works offline.
+
+It replaces several tools at once: an image converter, a video and audio converter, a PDF tool, an e-book converter and an archiver. It reads over 100 file formats.
+
 ## How to use it
 
-**In Finder.** Right-click one or more files and choose **Convert**, or select them and press <kbd>⌘</kbd><kbd>U</kbd>. Pick a format and click **Convert**.
+**In Finder.** Right-click one or more files and choose **Convert**, or select them and press <kbd>⌘</kbd><kbd>U</kbd>. Pick a format and click **Convert**. Pressing <kbd>⌘</kbd><kbd>U</kbd> again closes the window.
 
 **In the app.** Open Isomer and drop files into its window. You can also drag a picture straight out of your browser, or copy files and paste them with <kbd>⌘</kbd><kbd>V</kbd>.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/drop-dark.png">
-    <img src="docs/drop-light.png" width="400" alt="The empty Isomer window">
+    <img src="docs/drop-light.png" width="464" alt="The empty Isomer window">
   </picture>
 </p>
+
+**In Shortcuts and Spotlight.** Isomer adds actions to the Shortcuts app: Convert Files, Make Files Smaller, Combine into One PDF, Pack into Archive, Protect PDF with Password and Remove PDF Password. Use them in your own shortcuts, or run them from Spotlight.
 
 The new file is saved next to the original. The original stays as it is, and nothing is ever overwritten.
 
@@ -50,18 +58,21 @@ The new file is saved next to the original. The original stays as it is, and not
 | --- | --- | --- |
 | **Images** | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, RAW, PSD, SVG, EPS and more | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, ICO, PDF |
 | **Videos** | MOV, MP4, MKV, AVI, WebM and more | MP4, MOV, MKV, WebM, GIF, or just the audio |
-| **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG and more | MP3, M4A, WAV, FLAC, AIFF, Opus |
-| **PDF** | | smaller PDF, single pages, chosen pages, rotated, merged, JPEG, PNG, Word, text |
-| **Documents** | Word, ODT, RTF, HTML, text, Markdown, EPUB | PDF, Word, ODT, RTF, text, HTML, EPUB |
+| **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG and more | MP3, M4A, WAV, FLAC, AIFF, Opus, Apple Lossless, iPhone ringtone |
+| **PDF** | | smaller, single pages, chosen pages, rotated, merged, with or without a password, images, Word, e-book |
+| **Documents** | Word, Pages, ODT, RTF, HTML, text, Markdown | PDF, Word, ODT, RTF, text, HTML, EPUB, MOBI, FB2 |
+| **E-books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, text, EPUB, MOBI, FB2 |
+| **Spreadsheets, presentations** | Excel, Numbers, CSV, PowerPoint, Keynote | PDF, Excel, CSV, Numbers, PowerPoint, Keynote, images |
+| **Archives** | ZIP, RAR, 7z, TAR, ISO and more | unpacked, ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 |
 
-Images and videos can also be resized and made smaller, photos can lose their location and camera data, and videos their sound. Scanned PDFs are read with text recognition when you convert them to Word or text.
+Images and videos can also be resized and made smaller, photos can lose their location and camera data, and videos their sound. The window shows the expected file size before you convert. Scanned PDFs are read with text recognition when you convert them to Word or text. Spreadsheets and presentations need Numbers or Keynote, which are free on the App Store.
 
-Several files of the same kind are converted in one go. Images and PDFs together become one PDF, videos and audio files together become audio.
+Several files are converted in one go. Files of different kinds fit together where it makes sense: images, PDFs and documents become one PDF, photos and videos become JPEG and MP4, videos and audio become audio. Any selection, folders included, can be packed into one archive.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.png">
-    <img src="docs/progress-light.png" width="404" alt="Progress window">
+    <img src="docs/progress-light.png" width="468" alt="Progress window">
   </picture>
 </p>
 
@@ -85,7 +96,7 @@ To remove it, move Isomer from Applications to the Trash.
 
 ## Build it yourself
 
-You need the Xcode Command Line Tools and Homebrew with `ffmpeg`, `ghostscript`, `pngquant` and `webp`.
+You need Xcode and Homebrew with `ffmpeg`, `ghostscript`, `pngquant` and `webp`.
 
 ```sh
 ./build.sh               # build, create the DMG, install to /Applications

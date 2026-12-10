@@ -20,7 +20,7 @@ final class ProgressPanel: NSObject {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 404, height: 60),
                         styleMask: [.titled, .miniaturizable, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
-        panel.title = L("Umwandeln", "Convert")
+        panel.title = "Isomer"
         panel.titlebarAppearsTransparent = true
         panel.titlebarSeparatorStyle = .none
         panel.isReleasedWhenClosed = false
@@ -80,11 +80,11 @@ final class ProgressPanel: NSObject {
         detail.stringValue = Self.detail(progress: progress, started: started)
     }
 
-    /// "42 % – About 2 minutes" / "Please wait…"
+    /// "42 % · About 2 minutes" / "Please wait…"
     static func detail(progress: Double?, started: Date) -> String {
         let elapsed = Date().timeIntervalSince(started)
         guard let p = progress else { return L("Bitte warten …", "Please wait…") }
-        return "\(Int(p * 100)) % – " + (p > 0.03 && elapsed > 3 ? remaining(elapsed * (1 - p) / p) : L("Verbleibende Zeit berechnen …", "Estimating time remaining…"))
+        return "\(Int(p * 100)) % · " + (p > 0.03 && elapsed > 3 ? remaining(elapsed * (1 - p) / p) : L("Verbleibende Zeit berechnen …", "Estimating time remaining…"))
     }
 
     static func remaining(_ s: Double) -> String {
