@@ -1328,7 +1328,11 @@ final class Converter {
         case "tbz2": args += ["--format", "pax", "-j"]
         default: args += ["--format", "pax", "-z"]   // tgz
         }
-        try run(Self.tar, args + ["-C", base.path, "--"] + names)
+        // names come from a list file: thousands of them don't fit on a command line
+        let list = fm.temporaryDirectory.appendingPathComponent("Isomer-\(UUID().uuidString).list")
+        try Data(names.map { $0 + "\0" }.joined().utf8).write(to: list)
+        defer { try? fm.removeItem(at: list) }
+        try run(Self.tar, args + ["-C", base.path, "--null", "-T", list.path])
     }
 
     /// Unpacks into an empty folder
