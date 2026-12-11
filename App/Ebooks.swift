@@ -47,7 +47,7 @@ extension Converter {
     // MARK: FictionBook (FB2)
 
     func readFB2(_ file: URL) throws -> (chapters: [NSAttributedString], cover: URL?) {
-        let fail = Fail(L("E-Book lässt sich nicht lesen", "Can’t read the e-book"))
+        let fail = Fail(L("E-Book lässt sich nicht lesen.", "Can’t read the e-book."))
         // many FB2 files are not quite valid XML: if strict reading fails, repair it
         guard let doc = (try? XMLDocument(contentsOf: file, options: [])) ?? (try? XMLDocument(contentsOf: file, options: [.documentTidyXML])),
               let root = doc.rootElement() else { throw fail }
@@ -165,7 +165,7 @@ extension Converter {
     // MARK: Kindle (MOBI, AZW, AZW3, PRC)
 
     func readMOBI(_ file: URL) throws -> (chapters: [NSAttributedString], cover: URL?) {
-        let fail = Fail(L("E-Book lässt sich nicht lesen", "Can’t read the e-book"))
+        let fail = Fail(L("E-Book lässt sich nicht lesen.", "Can’t read the e-book."))
         let d = [UInt8](try Data(contentsOf: file))
         func u16(_ o: Int) -> Int { o + 2 <= d.count ? Int(d[o]) << 8 | Int(d[o + 1]) : 0 }
         func u32(_ o: Int) -> Int { o + 4 <= d.count ? Int(d[o]) << 24 | Int(d[o + 1]) << 16 | Int(d[o + 2]) << 8 | Int(d[o + 3]) : 0 }

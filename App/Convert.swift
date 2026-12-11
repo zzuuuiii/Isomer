@@ -217,7 +217,7 @@ final class Converter {
     /// Alert title after a job, the same in the window and after a right-click
     static func outcomeTitle(_ action: String, isError: Bool, someDone: Bool) -> String {
         if someDone {
-            return isError ? L("Nicht alles hat geklappt", "Not everything worked") : L("Einige Dateien wurden übersprungen", "Some files were skipped")
+            return isError ? L("Nicht alles hat geklappt", "Not everything worked") : L("Nicht alles wurde umgewandelt", "Not everything was converted")
         }
         if !isError { return L("Nichts zu tun", "Nothing to do") }
         if action.hasPrefix("arc.pack") { return L("Packen hat nicht geklappt", "Couldn’t archive") }
@@ -274,7 +274,7 @@ final class Converter {
         let tmp = work.appendingPathComponent("ausgabe").appendingPathExtension(ext)
         try body(tmp)
         if cancelled { throw Fail(L("Abgebrochen", "Cancelled")) }
-        guard fm.fileExists(atPath: tmp.path) else { throw Fail(L("Keine Ausgabe entstanden", "No output was created")) }
+        guard fm.fileExists(atPath: tmp.path) else { throw Fail(L("Keine Ausgabe entstanden.", "No output was created.")) }
         let final = freeURL(dir, name, ext)
         try fm.moveItem(at: tmp, to: final)
         outputs.append(final)
@@ -410,13 +410,13 @@ final class Converter {
         if Kinds.norm(url) == "svg" { return try svgSource(url) }
         if ["eps", "ai"].contains(Kinds.norm(url)) { return try postScriptSource(url) }
         guard let s = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetCount(s) > 0 else { throw Fail(L("Bild lässt sich nicht lesen", "Can’t read the image")) }
+              CGImageSourceGetCount(s) > 0 else { throw Fail(L("Bild lässt sich nicht lesen.", "Can’t read the image.")) }
         return s
     }
 
     /// SVG drawn as a PNG in memory: twice its size, at least 1024 px on the long side
     func svgSource(_ url: URL) throws -> CGImageSource {
-        let fail = Fail(L("SVG lässt sich nicht lesen", "Can’t read the SVG"))
+        let fail = Fail(L("SVG lässt sich nicht lesen.", "Can’t read the SVG."))
         let data: Data = try onMain {
             guard let img = NSImage(contentsOf: url), img.size.width > 0, img.size.height > 0 else { throw fail }
             let long = max(img.size.width, img.size.height)
@@ -447,7 +447,7 @@ final class Converter {
                        "-dFirstPage=1", "-dLastPage=1", "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER",
                        "-sOutputFile=" + tmp.path.replacingOccurrences(of: "%", with: "%%"), url.path])
         guard let data = try? Data(contentsOf: tmp), let s = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(s) > 0
-        else { throw Fail(L("\(url.lastPathComponent) lässt sich nicht lesen", "Can’t read \(url.lastPathComponent)")) }
+        else { throw Fail(L("Bild lässt sich nicht lesen.", "Can’t read the image.")) }
         return s
     }
 
@@ -467,7 +467,7 @@ final class Converter {
     func writeICNS(_ img: CGImage, to url: URL) throws {
         let long = max(img.width, img.height)
         let sizes = [16, 32, 64, 128, 256, 512, 1024].filter { $0 <= max(long, 16) }
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "com.apple.icns" as CFString, sizes.count, nil) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "com.apple.icns" as CFString, sizes.count, nil) else { throw Fail(L("Format nicht unterstützt.", "Format not supported.")) }
         for side in sizes {
             guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
@@ -477,7 +477,7 @@ final class Converter {
             ctx.draw(img, in: CGRect(x: (Double(side) - w) / 2, y: (Double(side) - h) / 2, width: w, height: h))
             if let i = ctx.makeImage() { CGImageDestinationAddImage(dest, i, nil) }
         }
-        guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
+        guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden.", "Couldn’t save the image.")) }
     }
 
     func pixelSize(_ s: CGImageSource) -> (Int, Int) {
@@ -497,7 +497,7 @@ final class Converter {
             kCGImageSourceThumbnailMaxPixelSize: maxPixel ?? max(w, h, 1),
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        guard let img = CGImageSourceCreateThumbnailAtIndex(s, 0, opts as CFDictionary) else { throw Fail(L("Bild lässt sich nicht lesen", "Can’t read the image")) }
+        guard let img = CGImageSourceCreateThumbnailAtIndex(s, 0, opts as CFDictionary) else { throw Fail(L("Bild lässt sich nicht lesen.", "Can’t read the image.")) }
         return img
     }
 
@@ -541,12 +541,12 @@ final class Converter {
         if ext == "webp" { return try writeWebP(img, to: url, quality: quality) }
         if ext == "icns" { return try writeICNS(img, to: url) }
         guard let type = imageTypes[ext],
-              let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else { throw Fail(L("Format \(ext) wird nicht unterstützt", "Format \(ext) isn’t supported")) }
+              let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else { throw Fail(L("Format \(ext) wird nicht unterstützt.", "Format \(ext) isn’t supported.")) }
         var p = props
         if let q = quality ?? lossyQuality[ext] { p[kCGImageDestinationLossyCompressionQuality] = q }
         if ext == "tiff" { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFCompression: 5] } // LZW
         CGImageDestinationAddImage(dest, ext == "jpg" ? flattened(img) : ext == "ico" ? iconImage(img) : img, p as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
+        guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden.", "Couldn’t save the image.")) }
     }
 
     /// WebP via cwebp; lossless if quality is nil and the image has transparency or comes from PNG
@@ -581,12 +581,12 @@ final class Converter {
                     try write(try oriented(s), to: out, ext: op, quality: nil, props: carriedProperties(s))
                 } else {
                     // Straight from the source: rotation and metadata are preserved
-                    guard let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[op]! as CFString, 1, nil) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+                    guard let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[op]! as CFString, 1, nil) else { throw Fail(L("Format nicht unterstützt.", "Format not supported.")) }
                     var p: [CFString: Any] = [:]
                     if let q = lossyQuality[op] { p[kCGImageDestinationLossyCompressionQuality] = q }
                     if op == "tiff" { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFCompression: 5] }
                     CGImageDestinationAddImageFromSource(dest, s, 0, p as CFDictionary)
-                    guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
+                    guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden.", "Couldn’t save the image.")) }
                 }
             }
 
@@ -601,7 +601,7 @@ final class Converter {
             try produce(dir, baseName(file), "pdf") { out in
                 let doc = PDFDocument()
                 doc.insert(try pdfPage(file), at: 0)
-                guard doc.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+                guard doc.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
             }
 
         case "compress":
@@ -630,9 +630,9 @@ final class Converter {
                 if target == "webp" {
                     try writeWebP(try oriented(s), to: out, quality: q)
                 } else {
-                    guard let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[target]! as CFString, 1, nil) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+                    guard let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[target]! as CFString, 1, nil) else { throw Fail(L("Format nicht unterstützt.", "Format not supported.")) }
                     CGImageDestinationAddImageFromSource(dest, s, 0, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
-                    guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden", "Couldn’t save the image")) }
+                    guard CGImageDestinationFinalize(dest) else { throw Fail(L("Bild konnte nicht gespeichert werden.", "Couldn’t save the image.")) }
                 }
                 try requireSmaller(out, than: file, tooSmall.text)
             }
@@ -759,16 +759,16 @@ final class Converter {
         let scale = 842 / max(w, h)
         let ns = NSImage(cgImage: img, size: NSSize(width: w * scale, height: h * scale))
         let box = NSRect(x: 0, y: 0, width: w * scale, height: h * scale)
-        guard let page = PDFPage(image: ns, options: [.mediaBox: NSValue(rect: box), .compressionQuality: 0.9]) else { throw Fail(L("Bild lässt sich nicht in PDF einfügen", "Can’t add the image to the PDF")) }
+        guard let page = PDFPage(image: ns, options: [.mediaBox: NSValue(rect: box), .compressionQuality: 0.9]) else { throw Fail(L("Bild lässt sich nicht in PDF einfügen.", "Can’t add the image to the PDF.")) }
         return page
     }
 
     func openPDF(_ file: URL) throws -> PDFDocument {
-        guard let doc = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen", "Can’t open the PDF")) }
+        guard let doc = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen.", "Can’t open the PDF.")) }
         if doc.isLocked {
             if let password, doc.unlock(withPassword: password) { return doc }
             guard let given = askPassword(file, false) else { throw Fail(L("Abgebrochen", "Cancelled")) }
-            guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort", "Wrong password")) }
+            guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort.", "Wrong password.")) }
             password = given
         }
         return doc
@@ -777,7 +777,7 @@ final class Converter {
     func save(_ pages: [PDFPage], to url: URL) throws {
         let doc = PDFDocument()
         for (i, p) in pages.enumerated() { doc.insert(p.copy() as! PDFPage, at: i) }
-        guard doc.write(to: url) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+        guard doc.write(to: url) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
     }
 
     /// Files of different kinds, each by its own kind:
@@ -820,7 +820,7 @@ final class Converter {
                 defer { progress = outer }
                 let before = outputs.count
                 if Kinds.kind(f) == .document { try document("pdf", f) } else { try office("pdf", f) }
-                guard outputs.count > before, let pdf = outputs.last else { throw Fail(L("\(f.lastPathComponent) ließ sich nicht in PDF umwandeln", "Couldn’t turn \(f.lastPathComponent) into a PDF")) }
+                guard outputs.count > before, let pdf = outputs.last else { throw Fail(L("\(f.lastPathComponent) ließ sich nicht in PDF umwandeln.", "Couldn’t turn \(f.lastPathComponent) into a PDF.")) }
                 outputs.removeLast(outputs.count - before)
                 parts.append(pdf)
             }
@@ -848,9 +848,9 @@ final class Converter {
                     try autoreleasepool {
                         let single = PDFDocument()
                         single.insert(try pdfPage(f), at: 0)
-                        guard single.write(to: part) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+                        guard single.write(to: part) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
                     }
-                    guard let d = PDFDocument(url: part), let p = d.page(at: 0) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+                    guard let d = PDFDocument(url: part), let p = d.page(at: 0) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
                     sources.append(d)
                     pages.append(p)
                 }
@@ -953,12 +953,12 @@ final class Converter {
             }
             try produce(dir, baseName(file, L("geschützt", "protected")), "pdf") { out in
                 guard doc.write(to: out, withOptions: [.userPasswordOption: password!, .ownerPasswordOption: password!]) else {
-                    throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF"))
+                    throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF."))
                 }
             }
 
         case "unlock":
-            guard let probe = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen", "Can’t open the PDF")) }
+            guard let probe = PDFDocument(url: file) else { throw Fail(L("PDF lässt sich nicht öffnen.", "Can’t open the PDF.")) }
             if !probe.isEncrypted { throw Note(L("\(file.lastPathComponent) hat kein Passwort.", "\(file.lastPathComponent) has no password.")) }
             let doc = try openPDF(file)
             try produce(dir, baseName(file, L("ohne Passwort", "unlocked")), "pdf") { out in
@@ -966,7 +966,7 @@ final class Converter {
                 let plain = PDFDocument()
                 for i in 0..<doc.pageCount { if let p = doc.page(at: i)?.copy() as? PDFPage { plain.insert(p, at: plain.pageCount) } }
                 if let attrs = doc.documentAttributes { plain.documentAttributes = attrs }
-                guard plain.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+                guard plain.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
             }
             if PDFDocument(url: outputs.last!)?.isEncrypted == true {
                 try? fm.removeItem(at: outputs.removeLast())
@@ -979,7 +979,7 @@ final class Converter {
                 if let p = doc.page(at: i) { p.rotation = (p.rotation + (op == "rotateR" ? 90 : 270)) % 360 }
             }
             try produce(dir, baseName(file, L("gedreht", "rotated")), "pdf") { out in
-                guard doc.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden", "Couldn’t save the PDF")) }
+                guard doc.write(to: out) else { throw Fail(L("PDF konnte nicht gespeichert werden.", "Couldn’t save the PDF.")) }
             }
 
         case "compress", "compress2":
@@ -1039,13 +1039,13 @@ final class Converter {
         let w = Int((pw * scale).rounded()), h = Int((ph * scale).rounded())
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { throw Fail(L("Seite lässt sich nicht zeichnen", "Can’t render the page")) }
+        else { throw Fail(L("Seite lässt sich nicht zeichnen.", "Can’t render the page.")) }
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.interpolationQuality = .high
         ctx.scaleBy(x: scale, y: scale)
         page.draw(with: .mediaBox, to: ctx)
-        guard let img = ctx.makeImage() else { throw Fail(L("Seite lässt sich nicht zeichnen", "Can’t render the page")) }
+        guard let img = ctx.makeImage() else { throw Fail(L("Seite lässt sich nicht zeichnen.", "Can’t render the page.")) }
         return img
     }
 
@@ -1059,7 +1059,7 @@ final class Converter {
             if part.isEmpty { continue }
             if part.contains("-") {
                 let ends = part.split(separator: "-", omittingEmptySubsequences: false)
-                guard ends.count == 2 else { throw Fail(L("„\(part)“ verstehe ich nicht. Beispiel: 1-3, 5, 8-", "Can’t read “\(part)”. Example: 1-3, 5, 8-")) }
+                guard ends.count == 2 else { throw Fail(L("„\(part)“ verstehe ich nicht. Beispiel: 1-3, 5, 8-.", "Can’t read “\(part)”. Example: 1-3, 5, 8-.")) }
                 let a: Int? = ends[0].isEmpty ? 1 : Int(ends[0])
                 let b = ends.count > 1 && !ends[1].isEmpty ? Int(ends[1]) : count
                 guard let a, let b, a >= 1, b <= count, a <= b else { throw Fail(L("„\(part)“ passt nicht (das PDF hat \(count) Seiten).", "“\(part)” is out of range (the PDF has \(count) pages).")) }
@@ -1194,7 +1194,7 @@ final class Converter {
             try produce(dir, baseName(file), "gif") { try ffmpeg(file, ["-vf", filter, "-loop", "0"], out: $0, duration: p.duration) }
 
         case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
-            if p.a.isEmpty { throw Fail(L("Das Video hat keinen Ton", "The video has no sound")) }
+            if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
             try soundTrack(op, file, p)
 
         case "compress":
@@ -1357,7 +1357,7 @@ final class Converter {
             if fmt == ext { return try audio("compress", file) }
             let p = probe(file)
             if p.empty { throw Fail(Self.unreadable) }
-            if p.a.isEmpty { throw Fail(L("\(file.lastPathComponent) hat keinen Ton", "\(file.lastPathComponent) has no sound")) }
+            if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
             let codec: [String] = switch fmt {
             case "mp3": ["-c:a", "libmp3lame", "-q:a", "5"]
             case "opus": ["-c:a", "libopus", "-b:a", "96k"]
@@ -1371,7 +1371,7 @@ final class Converter {
         let dir = file.deletingLastPathComponent()
         let p = probe(file)
         if p.empty { throw Fail(Self.unreadable) }
-        if p.a.isEmpty { throw Fail(L("\(file.lastPathComponent) hat keinen Ton", "\(file.lastPathComponent) has no sound")) }
+        if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
         let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         switch op {
         case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
@@ -1448,8 +1448,7 @@ final class Converter {
             }
         } catch {
             if cancelled { throw error }
-            throw Fail(L("Das Archiv ließ sich nicht entpacken. Vielleicht ist es beschädigt oder mit einem Passwort geschützt.",
-                         "The archive couldn’t be unpacked. It may be damaged or protected with a password."))
+            throw Fail(L("Das Archiv ließ sich nicht entpacken. Vielleicht ist es beschädigt oder mit einem Passwort geschützt.", "The archive couldn’t be unpacked. It may be damaged or protected with a password."))
         }
         // Mac details from zips made elsewhere, not real files
         try? fm.removeItem(at: dir.appendingPathComponent("__MACOSX"))
@@ -1522,7 +1521,7 @@ final class Converter {
 
     /// Spreadsheets and presentations
     func office(_ op: String, _ file: URL) throws {
-        guard let app = IWork.handling(file) else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        guard let app = IWork.handling(file) else { throw Fail(L("Format nicht unterstützt.", "Format not supported.")) }
         if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
         let dir = file.deletingLastPathComponent()
         if op == "jpg" || op == "png" {
@@ -1539,7 +1538,7 @@ final class Converter {
                 let out = work.appendingPathComponent("folien", isDirectory: true)
                 try iwork(app, file, op, to: out)
                 let made = ((try? fm.contentsOfDirectory(at: out, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
-                guard !made.isEmpty else { throw Fail(L("Keine Ausgabe entstanden", "No output was created")) }
+                guard !made.isEmpty else { throw Fail(L("Keine Ausgabe entstanden.", "No output was created.")) }
                 for f in made { try fm.moveItem(at: f, to: target.appendingPathComponent(f.lastPathComponent)) }
                 outputs.append(target)
             } catch {
@@ -1571,7 +1570,7 @@ final class Converter {
         case (_, "pages"), (_, "numbers"), (_, "key"): "save d in POSIX file dst"
         default: ""
         }
-        guard !how.isEmpty else { throw Fail(L("Format nicht unterstützt", "Format not supported")) }
+        guard !how.isEmpty else { throw Fail(L("Format nicht unterstützt.", "Format not supported.")) }
         let script = """
         on run argv
             set src to item 1 of argv
@@ -1614,8 +1613,7 @@ final class Converter {
         guard p.terminationStatus == 0 else {
             FileHandle.standardError.write(Data("osascript: \(msg)\n".utf8))
             if msg.contains("-1743") || msg.contains("-10004") {
-                throw Fail(L("Isomer darf \(app.name) nicht steuern. Erlauben unter Systemeinstellungen → Datenschutz & Sicherheit → Automation.",
-                             "Isomer isn’t allowed to control \(app.name). Allow it in System Settings → Privacy & Security → Automation."))
+                throw Fail(L("Isomer darf \(app.name) nicht steuern. Erlauben unter Systemeinstellungen → Datenschutz & Sicherheit → Automation.", "Isomer isn’t allowed to control \(app.name). Allow it in System Settings → Privacy & Security → Automation."))
             }
             if msg.contains("(-43)") {
                 throw Fail(L("\(app.name) konnte die Datei nicht öffnen.", "\(app.name) couldn’t open the file."))
@@ -1755,7 +1753,7 @@ final class Converter {
         let op = NSPrintOperation(view: tv, printInfo: info)
         op.showsPrintPanel = false
         op.showsProgressPanel = false
-        guard op.run() else { throw Fail(L("PDF konnte nicht erstellt werden", "Couldn’t create the PDF")) }
+        guard op.run() else { throw Fail(L("PDF konnte nicht erstellt werden.", "Couldn’t create the PDF.")) }
     }
 
     /// Images wider than the page are scaled down to the page width
@@ -1780,7 +1778,7 @@ final class Converter {
 
     /// Chapters of an EPUB in reading order and its cover image (DRM-free books only)
     func readEPUB(_ file: URL) throws -> (chapters: [NSAttributedString], cover: URL?) {
-        let fail = Fail(L("E-Book lässt sich nicht lesen", "Can’t read the e-book"))
+        let fail = Fail(L("E-Book lässt sich nicht lesen.", "Can’t read the e-book."))
         let tmp = fm.temporaryDirectory.appendingPathComponent("isomer-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         bookFolders.append(tmp)
@@ -1839,7 +1837,7 @@ final class Converter {
 
     /// Simple EPUB 3 with the whole text as one chapter (images are not carried over)
     func writeEPUB(_ doc: NSAttributedString, title: String, to out: URL) throws {
-        let fail = Fail(L("E-Book konnte nicht erstellt werden", "Couldn’t create the e-book"))
+        let fail = Fail(L("E-Book konnte nicht erstellt werden.", "Couldn’t create the e-book."))
         let html = try onMain {
             try doc.data(from: NSRange(location: 0, length: doc.length),
                          documentAttributes: [.documentType: NSAttributedString.DocumentType.html, .title: title])
