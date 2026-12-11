@@ -63,7 +63,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Updater.idle = { [unowned self] in
             dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && IntentRunner.active == 0 && ![.options, .working].contains(appWindow?.page)
         }
-        // also when only used through right-click; an update found then is offered once nothing is open
+        // also when only used through right-click: downloads quietly, Isomer stays until it's done
+        Updater.settled = { [weak self] in
+            guard let self, self.gotJob || self.appWindow == nil else { return }
+            if self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty, self.appWindow == nil, IntentRunner.active == 0 { self.finish() }
+        }
         if !managedByLattice { Updater.checkIfDue() }
         // Double-click: window right away. Launched for the service or for files: they arrive in a moment;
         // if nothing comes, the window appears anyway.
@@ -80,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         converter.shutdown()
+        if !cli, !managedByLattice { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
         try? FileManager.default.removeItem(at: Incoming.folder)
     }
 
@@ -231,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             mine(L("Speicherort jedes Mal fragen", "Ask Where to Save"), #selector(toggleSetting(_:)), tag: 3),
             mine(L("Ergebnis im Finder zeigen", "Show Result in Finder"), #selector(toggleSetting(_:)), tag: 4),
             mine(L("Originale in den Papierkorb legen", "Move Originals to Trash"), #selector(toggleSetting(_:)), tag: 6),
-            managedByLattice ? nil : mine(L("Automatisch nach Updates suchen", "Check for Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
+            managedByLattice ? nil : mine(L("Updates automatisch installieren", "Install Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
             .separator(), services, .separator(),
             item(L("Isomer ausblenden", "Hide Isomer"), #selector(NSApplication.hide(_:)), "h"),
             item(L("Andere ausblenden", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -374,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             quitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
                 // only quit when no window is open and nothing is running
                 guard let self, self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty, self.appWindow == nil,
-                      IntentRunner.active == 0 else { return }
+                      IntentRunner.active == 0, !Updater.busy else { return }
                 NSApp.terminate(nil)
             }
         }

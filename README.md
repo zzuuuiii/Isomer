@@ -86,6 +86,8 @@ Short conversions finish without a window. Longer ones show their progress like 
 
 Everything Isomer needs is inside the app. It speaks English and German, following your system language. A few settings are in the Isomer menu while the app is open, such as where to save and whether the window stays in front.
 
+Isomer updates itself. Once a day it asks GitHub whether there is a new version, downloads it in the background and swaps it in when Isomer quits. Nothing about you or your files is sent. Turn it off with **Install Updates Automatically** in the Isomer menu.
+
 To remove it, move Isomer from Applications to the Trash.
 
 ## If “Convert” is missing
@@ -103,7 +105,7 @@ You need Xcode and Homebrew with `ffmpeg`, `ghostscript`, `pngquant` and `webp`.
 ./build.sh --no-install  # build and create the DMG only
 ```
 
-Releases are built on GitHub. Once a month a new one is published automatically if one of the bundled converters has been updated.
+Releases are built on GitHub. Once a month a new one is published automatically if one of the bundled converters has been updated. Betas are built from the `beta` branch as pre-releases, and only people already running a beta get them as updates.
 
 ## License
 

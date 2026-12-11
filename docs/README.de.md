@@ -86,6 +86,8 @@ Kurze Umwandlungen laufen ohne Fenster. Längere zeigen ihren Fortschritt wie da
 
 Alles, was Isomer braucht, steckt in der App. Die Sprache folgt dem System: Deutsch oder Englisch. Ein paar Einstellungen stehen im Isomer-Menü, solange die App offen ist, etwa der Speicherort und ob das Fenster im Vordergrund bleibt.
 
+Isomer aktualisiert sich selbst. Einmal am Tag fragt es bei GitHub nach einer neuen Version, lädt sie im Hintergrund und tauscht sie beim Beenden aus. Über dich oder deine Dateien wird dabei nichts gesendet. Abschalten lässt es sich im Isomer-Menü mit **Updates automatisch installieren**.
+
 Zum Entfernen Isomer aus „Programme“ in den Papierkorb legen.
 
 ## Wenn „Umwandeln“ fehlt
@@ -103,7 +105,7 @@ Nötig sind Xcode und Homebrew mit `ffmpeg`, `ghostscript`, `pngquant` und `webp
 ./build.sh --no-install  # nur bauen und DMG erzeugen
 ```
 
-Veröffentlichte Versionen werden auf GitHub gebaut. Einmal im Monat erscheint automatisch eine neue, wenn einer der eingebauten Umwandler aktualisiert wurde.
+Veröffentlichte Versionen werden auf GitHub gebaut. Einmal im Monat erscheint automatisch eine neue, wenn einer der eingebauten Umwandler aktualisiert wurde. Betas entstehen aus dem Branch `beta` als Vorabversionen, und nur wer schon eine Beta nutzt, bekommt sie als Update.
 
 ## Lizenz
 
