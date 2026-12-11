@@ -1,6 +1,8 @@
 # Builds Isomer with the current converters (FFmpeg, Ghostscript, pngquant, libwebp), tests it and publishes a release.
 # - On the 1st of each month: only if a converter has a new version. The release is then "<version>.<n>".
 # - By hand (Actions > Release > Run workflow): builds the version in App/Info.plist; publishes if "publish" is ticked.
+#   With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch (e.g. beta), which
+#   the app only offers to people already running a beta. Final releases stay "latest".
 # Runs on macOS 15, so the bundled converters work on macOS 15 and later.
 name: Release
 
@@ -11,6 +13,10 @@ on:
     inputs:
       publish:
         description: Publish the release
+        type: boolean
+        default: false
+      beta:
+        description: Beta (pre-release, only offered to people who run a beta)
         type: boolean
         default: false
       notes:
@@ -28,6 +34,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
       NOTES: ${{ inputs.notes }}
+      BETA: ${{ github.event_name == 'workflow_dispatch' && inputs.beta }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +69,13 @@ jobs:
               before = dict(l.split() for l in open("previous/Converters.txt") if l.strip())
           changed = [f"{k} {before[k]} → {v}" if k in before else f"{k} {v}" for k, v in sorted(now.items()) if before.get(k) != v]
           notes = os.environ.get("NOTES", "")
-          if last is None or num(base) > num(last)[:len(num(base))]:
+          if os.environ.get("BETA") == "true":
+              # "1.9-beta.3": counts the betas of this version that are out already
+              tags = json.loads(subprocess.run(["gh", "release", "list", "--limit", "100", "--json", "tagName"],
+                                               capture_output=True, text=True).stdout or "[]")
+              n = 1 + sum(1 for t in tags if t["tagName"].startswith(f"v{base}-beta."))
+              version, go = f"{base}-beta.{n}", True
+          elif last is None or num(base) > num(last.split("-")[0])[:len(num(base))]:
               version, go = base, True            # a version that hasn't been released yet
           elif before and not changed:
               version, go = last, False           # nothing new
@@ -73,7 +86,9 @@ jobs:
               main = [c for c in changed if c.split()[0] in ("ffmpeg", "ghostscript", "pngquant", "webp")]
               notes = "Updated the built-in converters" + (": " + ", ".join(main or changed[:6]) if before else "") + "."
           if not notes: notes = f"Isomer {version}"
-          notes += "\n\nFirst launch: System Settings → Privacy & Security → Open Anyway. Coming from an older version, just replace the app in Applications."
+          if os.environ.get("BETA") == "true":
+              notes = "Beta: for trying out, may still have bugs. Betas update to the next beta and then to the final version.\n\n" + notes
+          notes += "\n\nFirst launch: System Settings → Privacy & Security → Open Anyway. Coming from 1.8 or older, replace the app in Applications once, from then on Isomer updates itself."
           with open(os.environ["GITHUB_OUTPUT"], "a") as o:
               o.write(f"version={version}\ngo={'true' if go else 'false'}\n")
           open("notes.md", "w").write(notes)
@@ -136,4 +151,5 @@ jobs:
         if: steps.plan.outputs.go == 'true' && env.PUBLISH == 'true'
         run: |
           gh release create "v${{ steps.plan.outputs.version }}" "$BUILD_DIR/Isomer.dmg" "$RUNNER_TEMP/Isomer-Source.zip" Converters.txt \
-            --title "Isomer ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$GITHUB_SHA"
+            --title "Isomer ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$GITHUB_SHA" \
+            $([ "$BETA" = true ] && echo "--prerelease --latest=false")
