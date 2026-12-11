@@ -128,7 +128,7 @@ final class Converter {
             return
         }
 
-        var problems: [String] = []
+        var problems: [(file: String, reason: String)] = []
         var notes: [String] = []
         for (i, (file, folder)) in files.enumerated() {
             if cancelled { return }
@@ -167,11 +167,38 @@ final class Converter {
                 notes.append(n.text)
             } catch {
                 if cancelled { return }
-                problems.append("\(file.lastPathComponent): \(error.localizedDescription)")
+                problems.append((file.lastPathComponent, error.localizedDescription))
             }
         }
-        if !problems.isEmpty { throw Fail(problems.joined(separator: "\n")) }
+        if !problems.isEmpty { throw Fail((Self.grouped(problems) + notes).joined(separator: "\n")) }
         if !notes.isEmpty { throw Note(notes.joined(separator: "\n")) }
+    }
+
+    /// One line per reason, so twenty damaged files don't give twenty identical lines
+    static func grouped(_ problems: [(file: String, reason: String)]) -> [String] {
+        var order: [String] = []
+        var files: [String: [String]] = [:]
+        for p in problems {
+            if files[p.reason] == nil { order.append(p.reason) }
+            files[p.reason, default: []].append(p.file)
+        }
+        return order.map { reason in
+            let names = files[reason]!
+            let shown = names.count > 3 ? names.prefix(2).joined(separator: ", ") + L(" und \(names.count - 2) weitere", " and \(names.count - 2) more")
+                                        : names.joined(separator: ", ")
+            return "\(shown): \(reason)"
+        }
+    }
+
+    /// Alert title after a job, the same in the window and after a right-click
+    static func outcomeTitle(_ action: String, isError: Bool, someDone: Bool) -> String {
+        if someDone {
+            return isError ? L("Nicht alles hat geklappt", "Not everything worked") : L("Einige Dateien wurden übersprungen", "Some files were skipped")
+        }
+        if !isError { return L("Nichts zu tun", "Nothing to do") }
+        if action.hasPrefix("arc.pack") { return L("Packen hat nicht geklappt", "Couldn’t archive") }
+        if action == "arc.unpack" { return L("Entpacken hat nicht geklappt", "Couldn’t unpack") }
+        return L("Umwandeln hat nicht geklappt", "Couldn’t convert")
     }
 
     /// "custom:fmt=jpg;size=max1920;small=1" -> ["fmt": "jpg", "size": "max1920", "small": "1"]

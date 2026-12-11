@@ -67,7 +67,7 @@ Die neue Datei liegt neben dem Original. Das Original bleibt, wie es ist, und es
 
 Bilder und Videos lassen sich außerdem verkleinern, bei Fotos Ort und Kameradaten entfernen, bei Videos der Ton. Das Fenster zeigt vorher, wie groß die neue Datei ungefähr wird. Gescannte PDFs werden beim Umwandeln in Word oder Text mit Texterkennung gelesen. Tabellen und Präsentationen brauchen Numbers oder Keynote, beide kostenlos im App Store.
 
-Mehrere Dateien werden in einem Durchgang umgewandelt. Verschiedene Arten passen zusammen, wo es Sinn ergibt: Bilder, PDFs und Dokumente ergeben eine PDF, Fotos und Videos werden zu JPEG und MP4, Videos und Audio zu Audio. Jede Auswahl, auch mit Ordnern, lässt sich in ein Archiv packen.
+Mehrere Dateien werden in einem Durchgang umgewandelt. Verschiedene Arten passen zusammen, wo es Sinn ergibt: Bilder, PDFs und Dokumente ergeben eine PDF, Fotos und Videos werden zu JPEG und MP4, Videos und Audio zu Audio. Jede Datei, jeder Ordner und jede Auswahl lässt sich in ein Archiv packen, auch Formate, die Isomer nicht umwandeln kann.
 
 <p align="center">
   <picture>

@@ -341,7 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if job.inWindow, let w = appWindow {
                     w.finished(job, outputs: outputs, message: message?.0, isError: message?.1 ?? false, cancelled: cancelled)
                 } else if let (text, isError) = message {
-                    report(text, isError: isError)
+                    let someDone = outputs.contains { FileManager.default.fileExists(atPath: $0.path) }
+                    report(text, title: Converter.outcomeTitle(job.action, isError: isError, someDone: someDone), isError: isError)
                 }
                 next()
             }
@@ -439,12 +440,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         closable(a)
     }
 
-    func report(_ text: String, isError: Bool) {
+    func report(_ text: String, title: String, isError: Bool) {
         if cli { print((isError ? "FEHLER: " : "HINWEIS: ") + text); return }
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.alertStyle = isError ? .warning : .informational
-        a.messageText = isError ? L("Umwandeln hat nicht geklappt", "Couldn’t convert") : L("Nichts zu tun", "Nothing to do")
+        a.messageText = title
         a.informativeText = text
         closable(a)
     }

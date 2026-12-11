@@ -38,24 +38,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Why the selection can't be converted: short title, an explanation for alerts and a one-line hint for the app window,
     /// nil if everything fits
     static func problem(_ urls: [URL]) -> (title: String, detail: String, hint: String)? {
-        let what = L("Isomer wandelt Bilder, Videos, Audio, PDFs, Dokumente, E-Books, Tabellen, Präsentationen und Archive um.",
-                     "Isomer converts images, videos, audio, PDFs, documents, e-books, spreadsheets, presentations, and archives.")
         // folders can always be packed, and what's inside them converted if it fits together
         if urls.contains(where: Kinds.isFolder) { return nil }
         // several files of any kind can always be packed into one archive
         if urls.count > 1, mode(for: Set(urls.map(Kinds.kind))) == nil { return nil }
-        let unknown = urls.filter { Kinds.kind($0) == .other }
-        if !unknown.isEmpty {
-            let exts = Set(unknown.map { $0.pathExtension.uppercased() })
-            let title: String
-            if exts.count == 1, let e = exts.first, !e.isEmpty {
-                title = L("\(e)-Dateien werden nicht unterstützt", "\(e) files aren’t supported")
-            } else {
-                title = unknown.count == 1 ? L("Dieses Format wird nicht unterstützt", "This format isn’t supported")
-                                           : L("Diese Formate werden nicht unterstützt", "These formats aren’t supported")
-            }
-            return (title, what, L("Möglich sind Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders work"))
-        }
+        // any other file can at least be packed, like several files of different kinds
+        if urls.contains(where: { Kinds.kind($0) == .other }) { return nil }
         // Pages, Numbers and Keynote files (and Office files through them) need the app
         let apps = Set(urls.compactMap { u -> Converter.IWork? in
             let a = Converter.IWork.handling(u)
@@ -360,7 +348,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             }
             return FileHeader(files: files, title: title, subtitle: parts.compactMap { $0 }.joined(separator: " · "))
         }
-        let bytes = files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let bytes = files.reduce(0) { $0 + FileHeader.size(of: $1) }
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         // for multiple files, the contained formats, so it's clear what is selected
         let several = files.count > 1
@@ -631,7 +619,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         for item in main.itemArray {
             guard let id = item.representedObject as? String, id.hasPrefix("pack:"), let name = Self.packTargets.first(where: { $0.0 == id })?.1 else { continue }
             let other = id == "pack:7z" ? 0.3 : id == "pack:tgz" ? 0.33 : 0.36
-            let bytes = packFacts.reduce(0.0) { $0 + Double($1.1) * (Self.packed.contains($1.0) ? 1 : other) }
+            // plus the name and details every file gets in the archive, which is what small files mostly consist of
+            let bytes = packFacts.reduce(0.0) { $0 + Double($1.1) * (Self.packed.contains($1.0) ? 1 : other) + 120 }
             item.title = titled(name, bytes)
         }
     }
@@ -819,6 +808,13 @@ extension ConvertDialog: NSTextFieldDelegate {
 final class FileHeader: NSStackView {
     /// Bytes of a file, or of everything inside a folder
     static func size(of url: URL) -> Int {
+        if (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
+            // apps and other bundles: everything inside them
+            var total = 0
+            let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey])
+            while let f = e?.nextObject() as? URL { total += (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+            return total
+        }
         guard Kinds.isFolder(url) else { return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
         return Kinds.expand([url]).reduce(0) { $0 + size(of: $1) }
     }

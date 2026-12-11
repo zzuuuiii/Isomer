@@ -67,7 +67,7 @@ The new file is saved next to the original. The original stays as it is, and not
 
 Images and videos can also be resized and made smaller, photos can lose their location and camera data, and videos their sound. The window shows the expected file size before you convert. Scanned PDFs are read with text recognition when you convert them to Word or text. Spreadsheets and presentations need Numbers or Keynote, which are free on the App Store.
 
-Several files are converted in one go. Files of different kinds fit together where it makes sense: images, PDFs and documents become one PDF, photos and videos become JPEG and MP4, videos and audio become audio. Any selection, folders included, can be packed into one archive.
+Several files are converted in one go. Files of different kinds fit together where it makes sense: images, PDFs and documents become one PDF, photos and videos become JPEG and MP4, videos and audio become audio. Any file, folder or selection can be packed into one archive, also formats Isomer can’t convert.
 
 <p align="center">
   <picture>

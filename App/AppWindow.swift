@@ -269,15 +269,9 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         token = UUID()
         progressPage = nil
         let made = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
-        if cancelled || message != nil {
+        if cancelled || (message != nil && made.isEmpty) {
             reopen(job.files)
-            if let message {
-                let a = NSAlert()
-                a.alertStyle = isError ? .warning : .informational
-                a.messageText = isError ? L("Umwandeln hat nicht geklappt", "Couldn’t convert") : L("Nichts zu tun", "Nothing to do")
-                a.informativeText = message
-                a.beginSheetModal(for: window)
-            }
+            if let message { alert(message, title: Converter.outcomeTitle(job.action, isError: isError, someDone: false), isError: isError) }
             return
         }
         guard !made.isEmpty else { reset(); return }
@@ -292,6 +286,27 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         // don't pull the window to the front while working in another app, or when Finder just showed the result
         if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
         else if !Settings.revealAfter { front() }
+        // part of the files worked: the result stays, the alert says what was left out
+        if let message { alert(message, title: Converter.outcomeTitle(job.action, isError: isError, someDone: true), isError: isError) }
+    }
+
+    /// Alert on the window; Escape and ⌘U close it like the ones after a right-click
+    private func alert(_ text: String, title: String, isError: Bool) {
+        let a = NSAlert()
+        a.alertStyle = isError ? .warning : .informational
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: "OK")
+        let sheet = a.window
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let escape = e.keyCode == 53 && mods.isEmpty
+            let commandU = mods == .command && e.charactersIgnoringModifiers?.lowercased() == "u"
+            guard escape || commandU, let self, self.window.attachedSheet === sheet else { return e }
+            self.window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+            return nil
+        }
+        a.beginSheetModal(for: window) { _ in if let monitor { NSEvent.removeMonitor(monitor) } }
     }
 
     private func reopen(_ files: [URL]) {
