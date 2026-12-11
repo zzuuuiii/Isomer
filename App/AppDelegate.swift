@@ -31,7 +31,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.mainMenu = menu()
     }
 
+    /// Quit by signal (Terminal, logout of a stuck app): stop the helper program and remove unfinished files like a normal quit
+    private var signals: [DispatchSourceSignal] = []
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            s.setEventHandler { [weak self] in self?.converter.shutdown(); exit(1) }
+            s.resume()
+            signals.append(s)
+        }
         Shortcut.install()
         converter.progress = { [weak self] p in DispatchQueue.main.async { self?.show(progress: p) } }
         converter.askPages = { [weak self] file, count in self?.askPages(file, count) }

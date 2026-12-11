@@ -167,11 +167,29 @@ final class Converter {
                 notes.append(n.text)
             } catch {
                 if cancelled { return }
-                problems.append((file.lastPathComponent, error.localizedDescription))
+                problems.append((file.lastPathComponent, Self.readable(error)))
             }
         }
         if !problems.isEmpty { throw Fail((Self.grouped(problems) + notes).joined(separator: "\n")) }
         if !notes.isEmpty { throw Note(notes.joined(separator: "\n")) }
+    }
+
+    /// System errors in plain words; the ones that name Isomer's hidden work folder would only confuse
+    static func readable(_ error: Error) -> String {
+        if error is Fail || error is Note { return error.localizedDescription }
+        let e = error as NSError
+        let posix = (e.userInfo[NSUnderlyingErrorKey] as? NSError).flatMap { $0.domain == NSPOSIXErrorDomain ? Int32($0.code) : nil }
+        if e.code == NSFileWriteNoPermissionError || [EACCES, EPERM, EROFS].contains(posix ?? 0) {
+            return L("Isomer darf in diesem Ordner nichts speichern. Im Menü „Speicherort jedes Mal fragen“ einschalten und einen anderen Ordner wählen.",
+                     "Isomer can’t save in this folder. Turn on “Ask Where to Save” in the menu and pick another folder.")
+        }
+        if e.code == NSFileWriteOutOfSpaceError || posix == ENOSPC {
+            return L("Auf dem Laufwerk ist nicht genug Platz.", "There isn’t enough space on the disk.")
+        }
+        if e.code == NSFileReadNoSuchFileError || e.code == NSFileNoSuchFileError || posix == ENOENT {
+            return L("Die Datei ist nicht mehr da.", "The file is gone.")
+        }
+        return e.localizedDescription
     }
 
     /// One line per reason, so twenty damaged files don't give twenty identical lines
@@ -744,7 +762,7 @@ final class Converter {
         if doc.isLocked {
             if let password, doc.unlock(withPassword: password) { return doc }
             guard let given = askPassword(file, false) else { throw Fail(L("Abgebrochen", "Cancelled")) }
-            guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort für \(file.lastPathComponent)", "Wrong password for \(file.lastPathComponent)")) }
+            guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort", "Wrong password")) }
             password = given
         }
         return doc
