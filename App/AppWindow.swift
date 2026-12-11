@@ -83,16 +83,17 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     /// In front and active, also right after a drop from Finder (Finder is still the active app then)
     func front() { Activation.bring(window) }
 
-    /// Centered title in line with the window buttons, like a plain macOS window.
-    /// The empty toolbar would push the system title to the left, away from the middle.
+    /// Title right next to the window buttons and in line with them.
+    /// The system title sits too far away from the buttons once the window has a toolbar.
     static func addTitle(to window: NSWindow) {
-        guard let content = window.contentView, let close = window.standardWindowButton(.closeButton) else { return }
+        guard let content = window.contentView, let close = window.standardWindowButton(.closeButton),
+              let zoom = window.standardWindowButton(.zoomButton) else { return }
         let label = TitleLabel(labelWithString: window.title)
         label.font = .titleBarFont(ofSize: 0)
         label.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(label)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            label.leadingAnchor.constraint(equalTo: zoom.trailingAnchor, constant: 12),
             label.centerYAnchor.constraint(equalTo: close.centerYAnchor),
         ])
     }
