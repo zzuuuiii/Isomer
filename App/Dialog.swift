@@ -773,8 +773,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     var isKey: Bool { !adopted && window.isKeyWindow }
     /// Already answered or fading out
     var isClosing: Bool { answered || fading }
-    /// Can be seen on screen (not hidden behind other windows)
-    var isShowing: Bool { window.isVisible && window.occlusionState.contains(.visible) }
     func bringToFront() { Activation.bring(window) }
 
     /// Quick fade instead of vanishing at once; the window is closed when it's gone

@@ -103,11 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var dialogs: [ConvertDialog] = []
 
     func pick(_ urls: [URL]) {
-        // the same files again (⌘U pressed twice in Finder): close their window instead of opening a second one
+        // the same files again from Finder: their window comes back instead of a second one
+        // (⌘U inside Isomer closes it, see the key monitor)
         let chosen = Set(urls.map(\.standardizedFileURL))
         if loading.contains(chosen) { return }   // its window is about to appear
         if let open = dialogs.first(where: { !$0.isClosing && Set($0.files.map(\.standardizedFileURL)) == chosen }) {
-            if open.isShowing { open.cancel() } else { open.bringToFront() }   // covered by other windows: bring it back
+            if open.isKey && NSApp.isActive { open.cancel() } else { open.bringToFront() }
             return
         }
         // the app window is open and free: the files go there instead of into a window of their own
