@@ -128,6 +128,11 @@ jobs:
           ls -la
           for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
           ls | grep -q "film (480p" || { echo "missing: smaller video"; exit 1; }
+          # the command line: wrapper script, JSON and a conversion
+          CLI="$APP/Contents/Resources/isomer"
+          "$CLI" formats --json film.mp4 | python3 -c 'import json,sys; assert "mp3" in json.load(sys.stdin)[0]["convert"]'
+          "$CLI" convert m4a ton.wav --json | python3 -c 'import json,sys; o=json.load(sys.stdin); assert o["outputs"] and not o["error"], o'
+          [ -s ton.m4a ] || { echo "missing: ton.m4a from the command line"; exit 1; }
 
       - name: Source archive
         if: steps.plan.outputs.go == 'true'

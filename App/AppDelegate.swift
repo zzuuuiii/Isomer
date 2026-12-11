@@ -103,6 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if cli { return }
         gotJob = true
         quitTimer?.invalidate()
+        // the window is busy converting: these files get their own small window, as after a right-click
+        if appWindow?.page == .working { pick(urls); return }
         openWindow()
         appWindow?.open(urls)
     }
@@ -180,7 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return
             }
             self.enqueue(Job(action: action, files: urls, outputDir: made?.outputDir))
-        }) else { return }
+        }) else {
+            // nothing usable came (e.g. an empty selection): don't stay open invisibly
+            if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && appWindow == nil { finish() }
+            return
+        }
         made = d
         d.show(offset: dialogs.count)
         dialogs.append(d)
@@ -196,7 +202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             w.onClose = { [weak self] in
                 guard let self else { return }
                 self.appWindow = nil
-                if self.dialogs.isEmpty && !self.busy && self.queue.isEmpty { NSApp.terminate(nil) }
+                guard self.dialogs.isEmpty && !self.busy && self.queue.isEmpty else { return }
+                // a Shortcuts action or an update download still running: quit once it's done
+                if self.pending == 0 && IntentRunner.active == 0 && !Updater.busy { NSApp.terminate(nil) } else { self.finish() }
             }
             appWindow = w
         }

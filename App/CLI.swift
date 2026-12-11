@@ -9,7 +9,7 @@ enum CLI {
 
       isomer formats <files>             what each file can become
       isomer convert <format> <files>    e.g. isomer convert mp4 clip.mov
-      isomer smaller <files>             images, videos, audio and PDFs, same format
+      isomer smaller <files>             make images, videos, audio and PDFs smaller
       isomer merge <files>               images, PDFs and documents into one PDF
       isomer pack <zip|7z|tgz> <files>   into one archive
       isomer unpack <archives>
@@ -20,6 +20,10 @@ enum CLI {
       --out <folder>     save the results there instead
       --pages <list>     for "pdf pages", e.g. 1-3,5,8-
       --json             one JSON object: {"outputs": [...], "notes": [...], "error": ...}
+                         (for "formats": a list with one entry per file)
+      --version          the Isomer version
+    Folders work too: their files of the matching kind are converted into a new folder next to them.
+    Messages and new file names follow the system language.
       ISOMER_PASSWORD    environment variable with the password for "pdf lock" and "pdf unlock"
 
     Exit codes: 0 done, 1 failed, 2 wrong use, 3 done with notes (files skipped or only partly saved).
@@ -32,7 +36,9 @@ enum CLI {
         case .video: ["mp4", "mov", "gif", "mkv", "webm", "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
         case .audio: ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
         case .pdf: ["jpg", "png", "docx", "txt", "epub"]
-        case .document: ["pdf", "docx", "txt", "odt", "rtf", "html", "epub", "mobi", "fb2", "pages"]
+        // Pages only when installed, and only for what Pages opens (as in the window)
+        case .document: ["pdf", "docx", "txt", "odt", "rtf", "html", "epub", "mobi", "fb2"]
+            + (Converter.IWork.pages.installed != nil && ["docx", "doc", "rtf", "txt", "text"].contains(ext) ? ["pages"] : [])
         case .sheet: ["pdf", "xlsx", "csv", "numbers"]
         case .slides: ["pdf", "pptx", "key", "jpg", "png"]
         case .archive: ["zip", "7z", "tgz", "tar", "txz", "tbz2"]
@@ -74,16 +80,23 @@ enum CLI {
             return v
         }
         if let i = args.firstIndex(of: "--json") { json = true; args.remove(at: i) }
-        if let o = take("--out") { out = URL(fileURLWithPath: (o as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL }
+        if args.contains("--version") {
+            print("Isomer \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+            return 0
+        }
+        if let o = take("--out") {
+            guard !o.isEmpty else { report(json: json, error: "--out needs a folder"); return 2 }
+            out = URL(fileURLWithPath: (o as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        }
         pages = take("--pages")
         guard let verb = args.first, !["-h", "--help", "help"].contains(verb) else { print(usage); return args.isEmpty ? 2 : 0 }
         args.removeFirst()
 
         do {
             if verb == "formats" { return try formats(files(args), json: json) }
-            let (jobs, fileCount) = try plan(verb, &args, pages: pages)
+            let (jobs, skipped) = try plan(verb, &args, pages: pages)
             if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
-            return run(jobs, out: out, json: json, given: fileCount)
+            return run(jobs, out: out, json: json, skipped: skipped)
         } catch let u as Usage {
             report(json: json, error: u.text)
             return 2
@@ -102,8 +115,8 @@ enum CLI {
         }
     }
 
-    /// (action, files) pairs for the converter
-    static func plan(_ verb: String, _ args: inout [String], pages: String?) throws -> ([(String, [URL])], Int) {
+    /// (action, files) pairs for the converter, and notes on files left out
+    static func plan(_ verb: String, _ args: inout [String], pages: String?) throws -> ([(String, [URL])], [String]) {
         func word(_ allowed: [String]) throws -> String {
             guard let w = args.first?.lowercased(), allowed.contains(w) else {
                 throw Usage(text: "\(verb): expected one of \(allowed.joined(separator: ", ")). See: isomer --help")
@@ -114,7 +127,9 @@ enum CLI {
         func grouped(_ urls: [URL], _ action: (FileKind, String) -> String?) throws -> [(String, [URL])] {
             var groups: [(String, [URL])] = []
             for u in urls {
-                guard let a = action(Kinds.kind(u), Kinds.norm(u)) else {
+                // a folder: the converter takes the files inside that fit; here the kind most of them have decides
+                let kind = Kinds.kind(u) == .folder ? folderKind(u) { action($0, "") != nil } : Kinds.kind(u)
+                guard let a = action(kind, Kinds.norm(u)) else {
                     throw Usage(text: "\(u.lastPathComponent) (\(kindName(Kinds.kind(u)))) can’t do that. See what it can: isomer formats \"\(u.lastPathComponent)\"")
                 }
                 if let i = groups.firstIndex(where: { $0.0 == a }) { groups[i].1.append(u) } else { groups.append((a, [u])) }
@@ -123,30 +138,33 @@ enum CLI {
         }
         switch verb {
         case "convert":
-            guard let t = args.first?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { throw Usage(text: "convert: format missing, e.g. isomer convert mp4 clip.mov") }
+            guard let given = args.first?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { throw Usage(text: "convert: format missing, e.g. isomer convert mp4 clip.mov") }
+            // jpeg, tif, heif, htm, aif: the same names as for the files
+            let t = Kinds.norm(URL(fileURLWithPath: "x.\(given)"))
             args.removeFirst()
             let urls = try files(args)
             // already in the format: left out, as in Shortcuts
             let todo = urls.filter { Kinds.norm($0) != t }
             if todo.isEmpty { throw Usage(text: "The files are already \(t.uppercased()).") }
-            return (try grouped(todo) { k, e in convertAction(k, e, t) }, urls.count)
+            let skipped = urls.filter { Kinds.norm($0) == t }.map { "\($0.lastPathComponent) is already \(t.uppercased())." }
+            return (try grouped(todo) { k, e in convertAction(k, e, t) }, skipped)
         case "smaller":
             let urls = try files(args)
             return (try grouped(urls) { k, _ in
                 switch k { case .image: "img.compress"; case .video: "vid.compress"; case .audio: "aud.compress"; case .pdf: "pdf.compress"; default: nil }
-            }, urls.count)
+            }, [])
         case "merge":
             let urls = try files(args)
             let kinds = Set(urls.map { Kinds.kind($0) })
             guard kinds.isSubset(of: [.image, .pdf, .document, .sheet, .slides]) else { throw Usage(text: "merge: only images, PDFs and documents") }
-            return ([(kinds.isDisjoint(with: [.document, .sheet, .slides]) ? "any.merge" : "mix.mergepdf", urls)], urls.count)
+            return ([(kinds.isDisjoint(with: [.document, .sheet, .slides]) ? "any.merge" : "mix.mergepdf", urls)], [])
         case "pack":
             let fmt = try word(["zip", "7z", "tgz"])
             let urls = try files(args)
-            return ([("arc.pack:\(fmt)", urls)], urls.count)
+            return ([("arc.pack:\(fmt)", urls)], [])
         case "unpack":
             let urls = try files(args)
-            return (try grouped(urls) { k, _ in k == .archive ? "arc.unpack" : nil }, urls.count)
+            return (try grouped(urls) { k, _ in k == .archive ? "arc.unpack" : nil }, [])
         case "pdf":
             let op = try word(["split", "rotate-right", "rotate-left", "text", "lock", "unlock", "pages"])
             let urls = try files(args)
@@ -163,14 +181,20 @@ enum CLI {
             if ["lock", "unlock"].contains(op), ProcessInfo.processInfo.environment["ISOMER_PASSWORD", default: ""].isEmpty {
                 throw Usage(text: "pdf \(op): set the password in ISOMER_PASSWORD")
             }
-            return (try grouped(urls) { k, _ in k == .pdf ? action : nil }, urls.count)
+            return (try grouped(urls) { k, _ in k == .pdf ? action : nil }, [])
         case "video":
             let op = try word(["1080", "720", "480", "mute"])
             let urls = try files(args)
-            return (try grouped(urls) { k, _ in k == .video ? "vid.\(op)" : nil }, urls.count)
+            return (try grouped(urls) { k, _ in k == .video ? "vid.\(op)" : nil }, [])
         default:
             throw Usage(text: "Unknown command “\(verb)”. See: isomer --help")
         }
+    }
+
+    /// The kind most files in the folder have among those `fits` accepts; .other if none
+    static func folderKind(_ folder: URL, _ fits: (FileKind) -> Bool) -> FileKind {
+        let kinds = Kinds.expand([folder]).map { Kinds.kind($0, look: false) }.filter(fits)
+        return Dictionary(grouping: kinds) { $0 }.max { $0.value.count < $1.value.count }?.key ?? .other
     }
 
     static func formats(_ urls: [URL], json: Bool) throws -> Int32 {
@@ -179,7 +203,7 @@ enum CLI {
         for u in urls {
             let k = Kinds.kind(u), e = Kinds.norm(u)
             var actions: [String] = []
-            if [.image, .video, .audio, .pdf].contains(k) { actions.append("smaller") }
+            if [.image, .video, .audio, .pdf].contains(k), !Kinds.readOnly.contains(e) { actions.append("smaller") }
             if [.image, .pdf, .document, .sheet, .slides].contains(k) { actions.append("merge") }
             if k == .pdf { actions += ["pdf split", "pdf rotate-right", "pdf rotate-left", "pdf text", "pdf pages", "pdf lock", "pdf unlock"] }
             if k == .video { actions += ["video 1080", "video 720", "video 480", "video mute"] }
@@ -188,7 +212,7 @@ enum CLI {
             list.append(["file": u.path, "kind": kindName(k), "convert": targets(k, e).filter { $0 != e }, "actions": actions])
         }
         if json {
-            print(String(decoding: try JSONSerialization.data(withJSONObject: list.count == 1 ? list[0] : list, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            print(String(decoding: try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
         } else {
             for i in list {
                 print("\((i["file"] as! String as NSString).lastPathComponent) (\(i["kind"]!))")
@@ -200,11 +224,21 @@ enum CLI {
         return 0
     }
 
-    static func run(_ jobs: [(String, [URL])], out: URL?, json: Bool, given: Int) -> Int32 {
+    static func run(_ jobs: [(String, [URL])], out: URL?, json: Bool, skipped: [String]) -> Int32 {
         let converter = Converter()
+        // stopped by a script or an agent (Ctrl-C, timeout): stop the helper program and leave no hidden work folders
+        let stop = { (sig: Int32) in
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            s.setEventHandler { converter.shutdown(); exit(128 + sig) }
+            s.resume()
+            return s
+        }
+        let sources = [SIGINT, SIGTERM, SIGHUP].map(stop)
+        defer { sources.forEach { $0.cancel() } }
         let password = ProcessInfo.processInfo.environment["ISOMER_PASSWORD"]
         converter.askPassword = { _, _ in password }
-        var outputs: [URL] = [], notes: [String] = [], errors: [String] = []
+        var outputs: [URL] = [], notes = skipped, errors: [String] = []
         for (action, group) in jobs {
             do {
                 try converter.perform(action, group, to: out)

@@ -26,7 +26,7 @@ enum Kinds {
         let e = norm(url)
         if e == "pdf" { return .pdf }
         if image.contains(e) { return .image }
-        if e == "ts" { return isTransportStream(url) ? .video : .other }   // .ts is also TypeScript
+        if e == "ts" { return !isTransportStream(url) ? .other : look && soundOnly(url) ? .audio : .video }   // .ts is also TypeScript
         if video.contains(e) { return look && soundOnly(url) ? .audio : .video }
         if audio.contains(e) { return .audio }
         if document.contains(e) { return .document }

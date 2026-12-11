@@ -276,26 +276,6 @@ enum IntentRunner {
     }
 
     /// The converter action that turns a file of this kind into the target format, nil if there is none
-    static func convert(_ kind: FileKind, _ ext: String, to t: String) -> String? {
-        switch kind {
-        case .image:
-            if ["jpg", "png", "heic", "webp", "gif", "pdf"].contains(t) { return "img.\(t)" }
-            if t == "mp4", ext == "gif" { return "img.mp4" }
-        case .video:
-            if ["mp4", "mov", "gif", "mp3", "m4a", "wav"].contains(t) { return "vid.\(t)" }
-        case .audio:
-            if ["mp3", "m4a", "wav"].contains(t) { return "aud.\(t)" }
-        case .pdf:
-            if ["jpg", "png", "docx", "txt", "epub"].contains(t) { return "pdf.\(t)" }
-        case .document:
-            if ["pdf", "docx", "txt", "epub"].contains(t) { return "doc.\(t)" }
-        case .sheet:
-            if t == "pdf" { return "app.pdf" }
-        case .slides:
-            if ["pdf", "jpg", "png"].contains(t) { return "app.\(t)" }
-        default:
-            break
-        }
-        return nil
-    }
+    /// (one table for Shortcuts and the command line)
+    static func convert(_ kind: FileKind, _ ext: String, to t: String) -> String? { CLI.convertAction(kind, ext, t) }
 }

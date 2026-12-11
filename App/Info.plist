@@ -41,6 +41,11 @@
 				<string>com.apple.quicktime-audio</string>
 				<string>com.apple.mpeg-4-ringtone</string>
 				<string>org.matroska.mka</string>
+				<string>org.matroska.mkv</string>
+				<string>com.microsoft.advanced-systems-format</string>
+				<string>org.mpeg.vob</string>
+				<string>com.dts.dts-audio</string>
+				<string>org.jpeg.jfif</string>
 				<string>com.divx.divx</string>
 				<string>public.archive</string>
 				<string>com.rarlab.rar-archive</string>
@@ -124,6 +129,11 @@
 				<string>com.apple.quicktime-audio</string>
 				<string>com.apple.mpeg-4-ringtone</string>
 				<string>org.matroska.mka</string>
+				<string>org.matroska.mkv</string>
+				<string>com.microsoft.advanced-systems-format</string>
+				<string>org.mpeg.vob</string>
+				<string>com.dts.dts-audio</string>
+				<string>org.jpeg.jfif</string>
 				<string>com.divx.divx</string>
 				<string>public.archive</string>
 				<string>com.rarlab.rar-archive</string>
@@ -144,6 +154,96 @@
 	</array>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Matroska Video</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.matroska.mkv</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mkv</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Windows Media Video (ASF)</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.advanced-systems-format</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>asf</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>DVD Video (VOB)</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.mpeg.vob</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>vob</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.audio</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>DTS Audio</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.dts.dts-audio</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>dts</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.jpeg</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>JFIF Image</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.jpeg.jfif</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>jfif</string>
+				</array>
+			</dict>
+		</dict>
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>

@@ -8,6 +8,8 @@ cd "${0:A:h}"
 NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleName" App/Info.plist)
 B="${BUILD_DIR:-$HOME/Library/Caches/Isomer.noindex}"   # .noindex: keeps the build copy from being registered as a service
 APP="$B/$NAME.app"
+# the folder is emptied: never a folder that holds anything else
+case "${B:A}" in /|"$HOME"|"$HOME/Library"|"${0:A:h}"|"${PWD:A}") echo "BUILD_DIR must be a separate build folder: $B" >&2; exit 1 ;; esac
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift

@@ -101,11 +101,13 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             var m2 = m ?? .pack
             // spreadsheets or presentations without Numbers or Keynote: only packing
             if [.sheet, .slides].contains(m2), inside.contains(where: { Converter.IWork.handling($0)?.installed == nil }) { m2 = .pack }
+            // .pages documents without Pages: the same
+            if m2 == .document, Self.missingApp(inside) != nil { m2 = .pack }
             mode = m2
             contents = m2 == .pack ? [] : inside
         } else {
-            Kinds.prefetch(urls)
-            var m = Self.mode(for: Set(urls.map { Kinds.kind($0) }))
+            let look = Kinds.prefetch(urls)
+            var m = Self.mode(for: Set(urls.map { Kinds.kind($0, look: look) }))
             // without Pages, Numbers or Keynote these can only be packed; the header says what's missing
             if m != nil, let app = Self.missingApp(urls) {
                 m = nil
@@ -191,7 +193,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             mute = check(L("Ton entfernen", "Remove sound"))
 
         case .audio:
-            // the expected size stands in each format item
+            // audio has no size menu: the formats alone
             main = popup(targets(Self.audioTargets), fallback: single == "mp3" ? "m4a" : "mp3")
             _ = row("Format:", main)
 

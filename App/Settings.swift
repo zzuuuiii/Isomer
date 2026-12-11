@@ -35,6 +35,7 @@ enum Settings {
 /// then it is asked again a moment later, so the keyboard doesn't stay with the other app.
 enum Activation {
     static func bring(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
         attempt(window)
         for delay in [0.15, 0.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
@@ -156,9 +157,12 @@ enum Updater {
                     return
                 }
                 download(dmg, version: version, digest: digest) { error in
-                    if error == nil { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck) }
+                    // also after a failed download, so it isn't fetched again on every window open (next try tomorrow)
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
+                    // "Check for Updates" may have been clicked while this download ran quietly
+                    let asked = manual || answer
                     finish()
-                    guard manual else { return }
+                    guard asked else { return }
                     if let error { tell(L("Update nicht geladen", "Couldn’t download the update"), error) } else { offerRestart(version) }
                 }
             }
