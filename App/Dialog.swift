@@ -84,17 +84,19 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             // a folder is only converted when it mainly holds one kind of file (photos, music, scans);
             // anything else (projects, downloads, mixed folders) is packed instead
             let all = Kinds.expand(files)
-            let known = all.filter { Kinds.kind($0) != .other }
-            let counts = Dictionary(grouping: known, by: Kinds.kind).mapValues(\.count)
+            let look = Kinds.prefetch(all)
+            let kind = { Kinds.kind($0, look: look) }
+            let known = all.filter { kind($0) != .other }
+            let counts = Dictionary(grouping: known, by: kind).mapValues(\.count)
             var m: Mode?
             var inside: [URL] = []
             if let top = counts.max(by: { $0.value < $1.value }), top.value * 10 >= all.count * 8, let tm = Self.mode(for: [top.key]) {
                 m = tm
-                inside = known.filter { Kinds.kind($0) == top.key }
+                inside = known.filter { kind($0) == top.key }
             } else if let p = counts[.image], let v = counts[.video], (p + v) * 10 >= all.count * 8 {
                 // camera roll exports: photos and videos
                 m = .photosVideos
-                inside = known.filter { [.image, .video].contains(Kinds.kind($0)) }
+                inside = known.filter { [.image, .video].contains(kind($0)) }
             }
             var m2 = m ?? .pack
             // spreadsheets or presentations without Numbers or Keynote: only packing
@@ -102,7 +104,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             mode = m2
             contents = m2 == .pack ? [] : inside
         } else {
-            var m = Self.mode(for: Set(urls.map(Kinds.kind)))
+            Kinds.prefetch(urls)
+            var m = Self.mode(for: Set(urls.map { Kinds.kind($0) }))
             // without Pages, Numbers or Keynote these can only be packed; the header says what's missing
             if m != nil, let app = Self.missingApp(urls) {
                 m = nil

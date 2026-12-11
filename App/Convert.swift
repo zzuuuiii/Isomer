@@ -31,6 +31,8 @@ final class Converter {
     private(set) var outputs: [URL] = []
     /// Originals that produced at least one result in the last `perform`
     private(set) var converted: [URL] = []
+    /// Damaged media files of which only a part could be read, as notes for the end
+    private var salvaged: [String] = []
 
     func cancel() {
         lock.lock(); defer { lock.unlock() }
@@ -93,7 +95,9 @@ final class Converter {
         var files: [(file: URL, folder: URL?)] = []
         for u in sorted {
             if Kinds.isFolder(u) {
-                let inside = Kinds.expand([u]).filter { wanted.contains(Kinds.kind($0)) }
+                let all = Kinds.expand([u])
+                let look = Kinds.prefetch(all)
+                let inside = all.filter { wanted.contains(Kinds.kind($0, look: look)) }
                     .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 files += inside.map { ($0, u) }
             } else {
@@ -140,6 +144,7 @@ final class Converter {
             outer(files.count > 1 ? base : nil)
             let before = outputs.count
             defer { if outputs.count > before { converted.append(file) } }
+            salvaged = []
             do {
                 if let folder {
                     // same subfolder inside the result folder
@@ -163,6 +168,7 @@ final class Converter {
                 case "mix": try mixed(op, file)
                 default: throw Fail(L("Unbekannte Aktion \(action)", "Unknown action \(action)"))
                 }
+                notes += salvaged
             } catch let n as Note {
                 notes.append(n.text)
             } catch {
@@ -1069,21 +1075,32 @@ final class Converter {
 
     // MARK: Video and audio
 
-    struct Probe { var v = "", a = "", pix = "", bits = 0, duration = 0.0 }
+    struct Probe {
+        var v = "", a = "", pix = "", bits = 0, duration = 0.0
+        /// neither picture nor sound found: unreadable, e.g. a recording that was cut off
+        var empty: Bool { v.isEmpty && a.isEmpty }
+    }
+
+    static let unreadable = L("Die Datei ist beschädigt oder unvollständig (etwa eine abgebrochene Aufnahme) und lässt sich nicht lesen.",
+                              "The file is damaged or incomplete (a recording that was cut off, for example) and can’t be read.")
+
+    /// Fills gaps that damaged files leave in the sound with silence, so picture and sound stay together
+    let fill = ["-af", "aresample=async=1"]
 
     /// One ffprobe call for video codec, audio codec, bit depth and duration
     func probe(_ file: URL) -> Probe {
         var r = Probe()
         let out = capture("ffprobe", ["-v", "error", "-show_entries",
-                                      "stream=codec_type,codec_name,pix_fmt,bits_per_raw_sample:format=duration", "-of", "json", file.path])
+                                      "stream=codec_type,codec_name,pix_fmt,bits_per_raw_sample:stream_disposition=attached_pic:format=duration",
+                                      "-of", "json", file.path])
         guard let json = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] else { return r }
         let streams = json["streams"] as? [[String: Any]] ?? []
-        if let v = streams.first(where: { $0["codec_type"] as? String == "video" }) {
+        // cover art (in songs, podcasts, audiobooks) doesn't count as picture
+        let cover = { (s: [String: Any]) in (s["disposition"] as? [String: Any])?["attached_pic"] as? Int == 1 }
+        if let v = streams.first(where: { $0["codec_type"] as? String == "video" && !cover($0) }) {
             r.v = v["codec_name"] as? String ?? ""
             r.pix = v["pix_fmt"] as? String ?? ""
         }
-        // Cover art in audio files doesn't count as video
-        if ["mjpeg", "png"].contains(r.v), Kinds.kind(file) == .audio { r.v = "" }
         if let a = streams.first(where: { $0["codec_type"] as? String == "audio" }) {
             r.a = a["codec_name"] as? String ?? ""
             r.bits = Int(a["bits_per_raw_sample"] as? String ?? "") ?? 0
@@ -1092,14 +1109,30 @@ final class Converter {
         return r
     }
 
-    func ffmpeg(_ input: URL, _ args: [String], out: URL, duration: Double) throws {
+    /// `retry`: other arguments to try if the first ones fail, e.g. re-encoding when copying a damaged file doesn't work
+    func ffmpeg(_ input: URL, _ args: [String], out: URL, duration: Double, retry: [String]? = nil) throws {
         progress(duration > 0 ? 0 : nil)
-        let full = ["-hide_banner", "-nostdin", "-y", "-i", input.path] + args
-            + ["-progress", "pipe:1", "-nostats", "-loglevel", "error", out.path]
-        try run("ffmpeg", full) { line in
-            if duration > 0, line.hasPrefix("out_time_us="), let us = Double(line.dropFirst(12)) {
-                self.progress(min(1, us / 1_000_000 / duration))
+        // genpts: make up missing timestamps (old AVI files, damaged recordings) instead of failing
+        let full = ["-hide_banner", "-nostdin", "-y", "-fflags", "+genpts", "-i", input.path] + args
+            + ["-max_muxing_queue_size", "4096", "-progress", "pipe:1", "-nostats", "-loglevel", "error", out.path]
+        do {
+            try run("ffmpeg", full) { line in
+                if duration > 0, line.hasPrefix("out_time_us="), let us = Double(line.dropFirst(12)) {
+                    self.progress(min(1, us / 1_000_000 / duration))
+                }
             }
+        } catch {
+            guard let retry, !cancelled else { throw error }
+            try? fm.removeItem(at: out)
+            return try ffmpeg(input, retry, out: out, duration: duration)
+        }
+        // damaged files: ffmpeg keeps what it can read; say so if a good part is missing (not when cut on purpose)
+        guard duration > 2, !args.contains("-t") else { return }
+        let got = Double(capture("ffprobe", ["-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", out.path])) ?? 0
+        if got > 0, got < duration * 0.9 {
+            let t = { (s: Double) in String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
+            salvaged.append(L("„\(input.lastPathComponent)“ ist beschädigt: Nur \(t(got)) von \(t(duration)) ließen sich retten.",
+                              "“\(input.lastPathComponent)” is damaged: only \(t(got)) of \(t(duration)) could be saved."))
         }
     }
 
@@ -1116,40 +1149,45 @@ final class Converter {
         if op.hasPrefix("custom:") { return try videoCustom(options(op), file) }
         let dir = file.deletingLastPathComponent()
         let p = probe(file)
-        if p.v.isEmpty { throw Fail(L("Keine Videospur gefunden", "No video track found")) }
+        if p.empty { throw Fail(Self.unreadable) }
+        if p.v.isEmpty { return try soundOnly(op, file, p) }
         let ext = Kinds.norm(file)
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
         let maps = ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
-        let aacArgs = ["-c:a", "aac_at", "-b:a", "192k"]
+        let aacArgs = ["-c:a", "aac_at", "-b:a", "192k"] + fill
+        let reencode = maps + (tenBit ? hevc(22, tenBit: true) : h264(20)) + aacArgs
 
         switch op {
         case "mp4", "mov":
             let okV: Set<String> = op == "mp4" ? ["h264", "hevc"] : ["h264", "hevc", "prores", "mjpeg"]
             let okA: Set<String> = op == "mp4" ? ["", "aac", "mp3", "alac", "ac3", "eac3"] : ["", "aac", "alac", "mp3", "pcm_s16le", "pcm_s24le"]
-            var args = maps + ["-movflags", "+faststart"]
+            var args = maps
             if okV.contains(p.v) && okA.contains(p.a) {
                 args += ["-c", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : [])   // remux losslessly
             } else if okV.contains(p.v) {
                 args += ["-c:v", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : []) + aacArgs
             } else {
-                args += (tenBit ? hevc(22, tenBit: true) : h264(20)) + aacArgs
+                args = reencode
             }
-            try produce(dir, baseName(file), op) { try ffmpeg(file, args, out: $0, duration: p.duration) }
+            let fast = ["-movflags", "+faststart"]
+            try produce(dir, baseName(file), op) {
+                try ffmpeg(file, args + fast, out: $0, duration: p.duration, retry: args == reencode ? nil : reencode + fast)
+            }
 
         case "mkv":
             // MKV holds almost any codec: just repack
             let args = ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c", "copy"]
-            try produce(dir, baseName(file), "mkv") { try ffmpeg(file, args, out: $0, duration: p.duration) }
+            try produce(dir, baseName(file), "mkv") { try ffmpeg(file, args, out: $0, duration: p.duration, retry: reencode) }
 
         case "webm":
-            var args = ["-map", "0:v:0", "-map", "0:a:0?"]
+            let maps = ["-map", "0:v:0", "-map", "0:a:0?"]
+            let vp9 = maps + ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4",
+                              "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"] + fill
             if ["vp8", "vp9", "av1"].contains(p.v) && ["", "opus", "vorbis"].contains(p.a) {
-                args += ["-c", "copy"]
+                try produce(dir, baseName(file), "webm") { try ffmpeg(file, maps + ["-c", "copy"], out: $0, duration: p.duration, retry: vp9) }
             } else {
-                args += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4",
-                         "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"]
+                try produce(dir, baseName(file), "webm") { try ffmpeg(file, vp9, out: $0, duration: p.duration) }
             }
-            try produce(dir, baseName(file), "webm") { try ffmpeg(file, args, out: $0, duration: p.duration) }
 
         case "gif":
             let filter = "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
@@ -1157,11 +1195,11 @@ final class Converter {
 
         case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
             if p.a.isEmpty { throw Fail(L("Das Video hat keinen Ton", "The video has no sound")) }
-            try produce(dir, baseName(file), audioExt(op)) { try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + audioCodec(op, p), out: $0, duration: p.duration) }
+            try soundTrack(op, file, p)
 
         case "compress":
             let outExt = ext == "mov" ? "mov" : "mp4"
-            let args = maps + hevc(26, tenBit: tenBit) + ["-c:a", "aac_at", "-b:a", "128k", "-movflags", "+faststart"]
+            let args = maps + hevc(26, tenBit: tenBit) + ["-c:a", "aac_at", "-b:a", "128k"] + fill + ["-movflags", "+faststart"]
             try produce(dir, baseName(file, L("komprimiert", "compressed")), outExt) { out in
                 try ffmpeg(file, args, out: out, duration: p.duration)
                 try requireSmaller(out, than: file, L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed."))
@@ -1179,11 +1217,49 @@ final class Converter {
             let known: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "3gp", "flv", "ogv", "wmv", "asf", "mts", "m2ts", "mxf", "vob", "f4v"]
             let muteExt = known.contains(file.pathExtension.lowercased()) ? file.pathExtension.lowercased() : "mkv"
             try produce(dir, baseName(file, L("ohne Ton", "no sound")), muteExt) {
-                try ffmpeg(file, ["-map", "0:v", "-c", "copy", "-an", "-map_metadata", "0"], out: $0, duration: p.duration)
+                try ffmpeg(file, ["-map", "0:v", "-c", "copy", "-an", "-map_metadata", "0"], out: $0, duration: p.duration,
+                           retry: ["-map", "0:v:0", "-an", "-map_metadata", "0"] + (tenBit ? hevc(22, tenBit: true) : h264(20)))
             }
 
         default:
             throw Fail(L("Unbekannte Videoaktion \(op)", "Unknown video action \(op)"))
+        }
+    }
+
+    /// A video file that only holds sound (a song or podcast saved as .mp4): sound formats as usual,
+    /// video formats get just the sound, things that need a picture say so
+    func soundOnly(_ op: String, _ file: URL, _ p: Probe) throws {
+        switch op {
+        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
+            try soundTrack(op, file, p)
+        case "compress":
+            try audio("compress", file)
+        case "mp4", "mov", "mkv", "webm":
+            let copy = ["-c:a", "copy"]
+            let again = op == "webm" ? ["-c:a", "libopus", "-b:a", "128k"] + fill : ["-c:a", "aac_at", "-b:a", "192k"] + fill
+            let fits: Set<String> = switch op {
+            case "webm": ["opus", "vorbis"]
+            case "mkv": [p.a]
+            default: ["aac", "alac", "mp3"]
+            }
+            let codec = fits.contains(p.a) ? copy : again
+            let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+            let fast = ["mp4", "mov"].contains(op) ? ["-movflags", "+faststart"] : []
+            try produce(file.deletingLastPathComponent(), baseName(file), op) {
+                try ffmpeg(file, base + codec + fast, out: $0, duration: p.duration, retry: codec == copy ? base + again + fast : nil)
+            }
+        default:
+            throw Fail(L("Die Datei enthält nur Ton, kein Bild.", "The file only holds sound, no picture."))
+        }
+    }
+
+    /// The sound of a file in an audio format; copied when the codec already fits, re-encoded if copying fails
+    func soundTrack(_ op: String, _ file: URL, _ p: Probe) throws {
+        let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+        let codec = audioCodec(op, p)
+        try produce(file.deletingLastPathComponent(), baseName(file), audioExt(op)) {
+            try ffmpeg(file, base + codec, out: $0, duration: p.duration,
+                       retry: codec.contains("copy") ? base + audioCodec(op, p, copy: false) : nil)
         }
     }
 
@@ -1209,20 +1285,21 @@ final class Converter {
         default: break
         }
         let p = probe(file)
-        if p.v.isEmpty { throw Fail(L("Keine Videospur gefunden", "No video track found")) }
+        if p.empty { throw Fail(Self.unreadable) }
+        if p.v.isEmpty { return try soundOnly(mute ? "mute" : small ? "compress" : container, file, p) }
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
         var args = ["-map", "0:v:0"] + (mute ? [] : ["-map", "0:a:0?"]) + ["-map_metadata", "0"]
         if !size.isEmpty { args += ["-vf", scaleFilter(size)] }
         if container == "webm" {
             args += ["-c:v", "libvpx-vp9", "-crf", small ? "38" : "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]
-            args += mute ? ["-an"] : ["-c:a", "libopus", "-b:a", small ? "96k" : "128k"]
+            args += mute ? ["-an"] : ["-c:a", "libopus", "-b:a", small ? "96k" : "128k"] + fill
         } else {
             if !small && size.isEmpty && ["h264", "hevc"].contains(p.v) {
                 args += ["-c:v", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : [])
             } else {
                 args += small ? hevc(26, tenBit: tenBit) : (tenBit ? hevc(23, tenBit: true) : h264(21))
             }
-            args += mute ? ["-an"] : ["-c:a", "aac_at", "-b:a", small ? "128k" : "192k"]
+            args += mute ? ["-an"] : ["-c:a", "aac_at", "-b:a", small ? "128k" : "192k"] + fill
             if container != "mkv" { args += ["-movflags", "+faststart"] }
         }
         var labels: [String] = []
@@ -1238,18 +1315,24 @@ final class Converter {
 
     func audioExt(_ target: String) -> String { target == "alac" ? "m4a" : target }
 
-    func audioCodec(_ target: String, _ p: Probe) -> [String] {
-        let hi = p.bits > 16
+    func audioCodec(_ target: String, _ p: Probe, copy: Bool = true) -> [String] {
         // same codec already: copy without re-encoding (no quality loss, much faster)
         let same: [String: Set<String>] = ["mp3": ["mp3"], "m4a": ["aac"], "flac": ["flac"], "opus": ["opus"], "alac": ["alac"]]
-        if same[target]?.contains(p.a) == true { return ["-c:a", "copy"] }
+        if copy, same[target]?.contains(p.a) == true { return ["-c:a", "copy"] }
+        if target == "m4r" {
+            // iPhone ringtone: at most 40 seconds, fades out at the end
+            let cut = min(40, p.duration > 0 ? p.duration : 40)
+            return ["-t", "40", "-af", "aresample=async=1,afade=t=out:st=\(max(0, cut - 2)):d=2", "-c:a", "aac_at", "-b:a", "256k", "-f", "ipod"]
+        }
+        let codec = encoder(target, p)
+        return codec.isEmpty ? [] : codec + fill
+    }
+
+    private func encoder(_ target: String, _ p: Probe) -> [String] {
+        let hi = p.bits > 16
         switch target {
         // Apple Lossless keeps the full quality in an .m4a file
         case "alac": return ["-c:a", "alac"]
-        // iPhone ringtone: at most 40 seconds, fades out at the end
-        case "m4r":
-            let cut = min(40, p.duration > 0 ? p.duration : 40)
-            return ["-t", "40", "-af", "afade=t=out:st=\(max(0, cut - 2)):d=2", "-c:a", "aac_at", "-b:a", "256k", "-f", "ipod"]
         case "mp3": return ["-c:a", "libmp3lame", "-q:a", "2"]
         case "m4a": return ["-c:a", "aac_at", "-b:a", "256k"]
         case "wav": return ["-c:a", hi ? "pcm_s24le" : "pcm_s16le"]
@@ -1273,6 +1356,7 @@ final class Converter {
             }
             if fmt == ext { return try audio("compress", file) }
             let p = probe(file)
+            if p.empty { throw Fail(Self.unreadable) }
             if p.a.isEmpty { throw Fail(L("\(file.lastPathComponent) hat keinen Ton", "\(file.lastPathComponent) has no sound")) }
             let codec: [String] = switch fmt {
             case "mp3": ["-c:a", "libmp3lame", "-q:a", "5"]
@@ -1280,17 +1364,18 @@ final class Converter {
             default: ["-c:a", "aac_at", "-b:a", "128k"]
             }
             try produce(file.deletingLastPathComponent(), baseName(file, L("komprimiert", "compressed")), fmt) {
-                try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + codec, out: $0, duration: p.duration)
+                try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + codec + fill, out: $0, duration: p.duration)
             }
             return
         }
         let dir = file.deletingLastPathComponent()
         let p = probe(file)
+        if p.empty { throw Fail(Self.unreadable) }
         if p.a.isEmpty { throw Fail(L("\(file.lastPathComponent) hat keinen Ton", "\(file.lastPathComponent) has no sound")) }
         let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         switch op {
         case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
-            try produce(dir, baseName(file), audioExt(op)) { try ffmpeg(file, base + audioCodec(op, p), out: $0, duration: p.duration) }
+            try soundTrack(op, file, p)
         case "compress":
             let ext = Kinds.norm(file)
             let (outExt, codec): (String, [String]) = switch ext {
@@ -1300,7 +1385,7 @@ final class Converter {
             default: ("m4a", ["-c:a", "aac_at", "-b:a", "160k"])
             }
             try produce(dir, baseName(file, L("komprimiert", "compressed")), outExt) { out in
-                try ffmpeg(file, base + codec, out: out, duration: p.duration)
+                try ffmpeg(file, base + codec + fill, out: out, duration: p.duration)
                 try requireSmaller(out, than: file, L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed."))
             }
         default:

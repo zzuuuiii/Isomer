@@ -92,7 +92,7 @@ struct CombinePDFIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<[IntentFile]> {
         let made = try await IntentRunner.run(files) { urls in
-            let kinds = Set(urls.map(Kinds.kind))
+            let kinds = Set(urls.map { Kinds.kind($0) })
             guard kinds.isSubset(of: [.image, .pdf, .document, .sheet, .slides]) else {
                 throw IntentFailure(L("Nur Bilder, PDFs und Dokumente lassen sich zu einer PDF zusammenfügen.",
                                       "Only images, PDFs and documents can be combined into a PDF."))
