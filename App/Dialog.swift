@@ -637,10 +637,13 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             guard let id = item.representedObject as? String, !id.hasPrefix("pack:"), let name = names[id] else { continue }
             let bytes: Double?
             switch mode {
-            case .image: bytes = total { imageBytes($0, id, ["pdf", "merge", "ico", "mp4"].contains(id) ? nil : step) }
+            // an icon is always about as big: no number needed
+            case .image where id == "ico": bytes = nil
+            case .image: bytes = total { imageBytes($0, id, ["pdf", "merge", "mp4"].contains(id) ? nil : step) }
             case .video where Self.audioOnly.contains(id): bytes = total { audioBytes($0, id) }
             case .video where id == "gif": bytes = total(gifBytes)
-            case .video: bytes = total { videoBytes($0, step) }
+            // MP4, MOV, MKV and WebM come out about the same size: the size menu below says it once
+            case .video: bytes = nil
             default: bytes = total { audioBytes($0, id) }
             }
             item.title = titled(name, bytes)
@@ -666,7 +669,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             let other = id == "pack:7z" ? 0.3 : id == "pack:tgz" ? 0.33 : 0.36
             // plus the name and details every file gets in the archive, which is what small files mostly consist of
             let bytes = packFacts.reduce(0.0) { $0 + Double($1.1) * (Self.packed.contains($1.0) ? 1 : other) + 120 }
-            item.title = titled(name, bytes)
+            let now = Double(packFacts.reduce(0) { $0 + $1.1 })
+            // photos, videos and PDFs barely shrink: a number the same as the original would only suggest a gain
+            item.title = titled(name, bytes < now * 0.9 ? bytes : nil)
         }
     }
 
