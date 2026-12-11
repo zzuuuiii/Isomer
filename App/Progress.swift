@@ -18,7 +18,7 @@ final class ProgressPanel: NSObject {
     // Sizes and fonts as in Finder's ProgressStatusView (copy window)
     override init() {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 404, height: 60),
-                        styleMask: [.titled, .miniaturizable, .nonactivatingPanel], backing: .buffered, defer: false)
+                        styleMask: [.titled, .closable, .miniaturizable, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.title = "Isomer"
         panel.titlebarAppearsTransparent = true
@@ -26,6 +26,8 @@ final class ProgressPanel: NSObject {
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
+        // like Finder's copy window: closing only hides it, the conversion goes on (the stop button ends it)
+        panel.standardWindowButton(.zoomButton)?.isEnabled = false
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 404, height: 60))
         icon.frame = NSRect(x: 18, y: 15, width: 32, height: 32)

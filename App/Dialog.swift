@@ -175,7 +175,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
         case .video:
             let list = [("mp4", "MP4"), ("mov", "MOV"), ("gif", "GIF"), ("-", ""), ("mkv", "MKV"), ("webm", "WebM"),
-                        ("-", ""), ("#", L("Nur Ton", "Audio only")), ("mp3", "MP3"), ("m4a", "M4A")]
+                        ("-", ""), ("#", L("Nur Ton", "Audio only")), ("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV")]
             main = popup(list, fallback: single == "mp4" ? "mov" : "mp4")
             _ = row("Format:", main)
             let s = popup([], remember: false)
@@ -254,8 +254,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             main.toolTip = L("Fotos werden JPEG, Videos MP4: lässt sich überall öffnen", "Photos become JPEG, videos MP4: opens everywhere")
         }
         labelFormats()
-        // folders and several files can also be packed as they are
-        if hasFolder || files.count > 1, mode != .pack, let menu = main.menu {
+        // everything can also be packed as it is (a single archive only converts, packing it again makes no sense)
+        if mode != .pack, hasFolder || files.count > 1 || mode != .archive, let menu = main.menu {
             menu.addItem(.separator())
             menu.addItem(NSMenuItem.sectionHeader(title: hasFolder ? L("Ordner packen", "Archive Folder") : L("Packen", "Archive")))
             for (id, title) in Self.packTargets {
