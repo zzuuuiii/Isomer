@@ -16,6 +16,8 @@ enum Kinds {
     /// Converted with Numbers (and Keynote below with Keynote), if installed
     static let sheet: Set<String> = ["numbers", "xlsx", "xls", "csv"]
     static let slides: Set<String> = ["key", "pptx", "ppt"]
+    /// Sound formats Isomer writes (ALAC as .m4a, iPhone ringtone as .m4r)
+    static let audioTargets = ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
     /// Read with the archive tool built into macOS; .gz, .bz2 and .xz only as packed tar archives
     static let archive: Set<String> = ["zip", "rar", "7z", "tar", "tgz", "tbz", "tbz2", "txz", "cab", "iso"]
 

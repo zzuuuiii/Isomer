@@ -33,8 +33,8 @@ enum CLI {
     static func targets(_ kind: FileKind, _ ext: String) -> [String] {
         switch kind {
         case .image: ["jpg", "png", "heic", "webp", "pdf", "avif", "tiff", "gif", "ico"] + (ext == "gif" ? ["mp4"] : [])
-        case .video: ["mp4", "mov", "gif", "mkv", "webm", "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
-        case .audio: ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
+        case .video: ["mp4", "mov", "gif", "mkv", "webm"] + Kinds.audioTargets
+        case .audio: Kinds.audioTargets
         case .pdf: ["jpg", "png", "docx", "txt", "epub"]
         // Pages only when installed, and only for what Pages opens (as in the window)
         case .document: ["pdf", "docx", "txt", "odt", "rtf", "html", "epub", "mobi", "fb2"]
@@ -249,6 +249,8 @@ enum CLI {
             }
             outputs += converter.outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
         }
+        // a protected PDF without ISOMER_PASSWORD stops the job like Cancel in the password dialog
+        if converter.cancelled, outputs.isEmpty, errors.isEmpty { errors.append("The PDF is protected: set ISOMER_PASSWORD.") }
         let error = errors.isEmpty ? nil : errors.joined(separator: "\n")
         if json {
             var o: [String: Any] = ["outputs": outputs.map(\.path), "notes": notes]

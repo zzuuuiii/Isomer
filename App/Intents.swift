@@ -253,6 +253,9 @@ enum IntentRunner {
                     guard Kinds.isFolder(u) else { return [u] }
                     return Kinds.expand([u]).sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 }
+                if converter.cancelled, files.isEmpty, problems.isEmpty {
+                    problems.append(L("Die PDF ist mit einem Passwort geschützt.", "The PDF is protected with a password."))
+                }
                 if files.isEmpty, !problems.isEmpty {
                     c.resume(throwing: IntentFailure(problems.joined(separator: "\n")))
                 } else {

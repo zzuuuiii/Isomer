@@ -128,7 +128,14 @@ final class Converter {
         }
 
         if action == "mix.mergepdf" {
-            try mergeMixed(files.map(\.file), dir: userDir)
+            // a folder may hold videos or songs too: only what becomes PDF pages
+            let pages = files.map(\.file).filter { [.image, .pdf, .document, .sheet, .slides].contains(Kinds.kind($0, look: false)) }
+            if pages.isEmpty { throw Note(L("Im Ordner ist nichts zum Umwandeln.", "There is nothing to convert in the folder.")) }
+            if sorted.count == 1, let folder = files.first?.folder {
+                try mergeMixed(pages, dir: userDir ?? folder.deletingLastPathComponent(), name: folder.lastPathComponent)
+            } else {
+                try mergeMixed(pages, dir: userDir)
+            }
             return
         }
 
@@ -281,6 +288,10 @@ final class Converter {
         return final
     }
 
+    func alreadySmall(_ file: URL) -> String {
+        L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed.")
+    }
+
     /// Keep the result only if it is noticeably smaller than the original
     func requireSmaller(_ out: URL, than src: URL, _ note: String) throws {
         if size(out) >= Int(Double(size(src)) * 0.95) { throw Note(note) }
@@ -377,6 +388,7 @@ final class Converter {
                 .split(separator: "\n").suffix(3).joined(separator: "\n")
             // Technical message only in the log, a readable sentence in the window
             FileHandle.standardError.write(Data("\(tool) (\(p.terminationStatus)): \(msg)\n".utf8))
+            if msg.contains("No space left") { throw Fail(L("Auf dem Laufwerk ist nicht genug Platz.", "There isn’t enough space on the disk.")) }
             throw Fail(Self.cantConvert)
         }
         return p.terminationStatus
@@ -566,6 +578,13 @@ final class Converter {
         let ext = Kinds.norm(file)
         let writable = Set(imageTypes.keys).union(["webp"])
 
+        // animated GIFs: Image I/O would keep only the first frame
+        if ext == "gif", CGImageSourceGetCount(s) > 1 {
+            if op.hasPrefix("max") || op.hasPrefix("scale") { return try animatedGIF(op, file, s) }
+            if op == "strip" { throw Note(L("\(file.lastPathComponent): GIFs enthalten keine Orts- oder Kameradaten.", "\(file.lastPathComponent): GIFs hold no location or camera data.")) }
+            if op == "webp" { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
+        }
+
         switch op {
         case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp", "ico", "icns":
             try produce(dir, baseName(file), op) { out in
@@ -605,8 +624,8 @@ final class Converter {
 
         case "compress":
             let name = baseName(file, L("komprimiert", "compressed"))
-            let tooSmall = Note(L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed."))
-            if ext == "gif" { throw Note(L("GIFs lassen sich nicht weiter verkleinern. Tipp: in WebP oder MP4 umwandeln.", "GIFs can’t be made smaller. Tip: convert to WebP or MP4.")) }
+            let tooSmall = Note(alreadySmall(file))
+            if ext == "gif" { throw Note(L("GIFs lassen sich nicht weiter verkleinern. Tipp: in MP4 umwandeln, das ist viel kleiner.", "GIFs can’t be made smaller. Tip: convert to MP4, it’s much smaller.")) }
             let alpha = try hasAlpha(oriented(s, maxPixel: 64))
             // Transparency is only preserved as PNG (JPEG would get black areas)
             if ext == "png" || (alpha && !["heic", "avif", "webp"].contains(ext)) {
@@ -685,6 +704,25 @@ final class Converter {
         }
     }
 
+    /// Smaller animated GIF with every frame, through ffmpeg (palette per GIF, so colors stay right)
+    func animatedGIF(_ op: String, _ file: URL, _ s: CGImageSource) throws {
+        let long = max(pixelSize(s).0, pixelSize(s).1)
+        let target: Int, label: String
+        if op.hasPrefix("max") {
+            target = Int(op.dropFirst(3))!
+            label = "\(target) px"
+            if long <= target { throw Note(L("\(file.lastPathComponent) ist schon kleiner als \(target) px.", "\(file.lastPathComponent) is already smaller than \(target) px.")) }
+        } else {
+            let pct = Int(op.dropFirst(5))!
+            target = max(1, long * pct / 100)
+            label = "\(pct) %"
+        }
+        let filter = "scale='if(gt(iw,ih),\(target),-1)':'if(gt(iw,ih),-1,\(target))':flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
+        try produce(file.deletingLastPathComponent(), baseName(file, label), "gif") {
+            try ffmpeg(file, ["-vf", filter, "-loop", "0"], out: $0, duration: 0)
+        }
+    }
+
     /// Format, size, compression and metadata in one pass
     func imageCustom(_ o: [String: String], _ file: URL) throws {
         let ext = Kinds.norm(file)
@@ -694,6 +732,10 @@ final class Converter {
         let size = o["size"] ?? ""
         let small = o["small"] == "1", strip = o["strip"] == "1"
         let changes = fmt != ext
+        // an animated GIF that stays a GIF: only the size can change without losing frames
+        if ext == "gif", fmt == "gif", !size.isEmpty, let s = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(s) > 1 {
+            return try image(size, file)
+        }
         switch [changes, !size.isEmpty, small, strip].filter({ $0 }).count {
         case 0: throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change."))
         case 1:
@@ -766,7 +808,11 @@ final class Converter {
         guard let doc = PDFDocument(url: file) else { throw Fail(Self.cantRead) }
         if doc.isLocked {
             if let password, doc.unlock(withPassword: password) { return doc }
-            guard let given = askPassword(file, false) else { throw Fail(L("Abgebrochen", "Cancelled")) }
+            guard let given = askPassword(file, false) else {
+                // Cancel in the password dialog stops the whole job, without an error and without asking again for the next file
+                lock.lock(); cancelled = true; lock.unlock()
+                throw Fail(L("Abgebrochen", "Cancelled"))
+            }
             guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort.", "Wrong password.")) }
             password = given
         }
@@ -800,7 +846,7 @@ final class Converter {
     }
 
     /// Pictures, PDFs, Word files, spreadsheets and presentations as one PDF, in the order of the selection
-    func mergeMixed(_ files: [URL], dir: URL?) throws {
+    func mergeMixed(_ files: [URL], dir: URL?, name: String? = nil) throws {
         let work = fm.temporaryDirectory.appendingPathComponent("isomer-merge-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
@@ -825,7 +871,7 @@ final class Converter {
             }
         }
         outputDir = dir
-        try mergePDF(parts, dir: dir ?? files[0].deletingLastPathComponent())
+        try mergePDF(parts, dir: dir ?? files[0].deletingLastPathComponent(), name: name)
         if !outputs.isEmpty { converted = files }
     }
 
@@ -947,7 +993,7 @@ final class Converter {
             let doc = try openPDF(file)
             // the same password for every file of this run
             if password == nil {
-                guard let new = askPassword(file, true), !new.isEmpty else { return }
+                guard let new = askPassword(file, true), !new.isEmpty else { lock.lock(); cancelled = true; lock.unlock(); return }
                 password = new
             }
             try produce(dir, baseName(file, L("geschützt", "protected")), "pdf") { out in
@@ -1000,7 +1046,7 @@ final class Converter {
                     "-dDownsampleMonoImages=true", "-dMonoImageResolution=300",
                     "-sOutputFile=" + out.path.replacingOccurrences(of: "%", with: "%%"), file.path,   // gs reads % in the output name as a page-number format
                 ])
-                try requireSmaller(out, than: file, strong ? L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed.") : L("\(file.lastPathComponent) ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "\(file.lastPathComponent) is already well compressed. “Make much smaller” may still help."))
+                try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("\(file.lastPathComponent) ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "\(file.lastPathComponent) is already well compressed. “Make much smaller” may still help."))
             }
 
         default:
@@ -1076,8 +1122,18 @@ final class Converter {
 
     struct Probe {
         var v = "", a = "", pix = "", bits = 0, duration = 0.0
+        /// a cover picture next to the sound (songs, podcasts)
+        var cover = false
         /// neither picture nor sound found: unreadable, e.g. a recording that was cut off
         var empty: Bool { v.isEmpty && a.isEmpty }
+        /// H.264/HEVC that Apple devices play: copied as it is; 4:4:4 or 10-bit H.264 is re-encoded instead
+        var playable: Bool {
+            switch v {
+            case "h264": ["yuv420p", "yuvj420p"].contains(pix)
+            case "hevc": ["yuv420p", "yuvj420p", "yuv420p10le"].contains(pix)
+            default: true
+            }
+        }
     }
 
     /// The two sentences for everything that goes wrong inside a file; the details are only in the log
@@ -1106,6 +1162,7 @@ final class Converter {
             r.v = v["codec_name"] as? String ?? ""
             r.pix = v["pix_fmt"] as? String ?? ""
         }
+        r.cover = streams.contains { $0["codec_type"] as? String == "video" && cover($0) }
         if let a = streams.first(where: { $0["codec_type"] as? String == "audio" }) {
             r.a = a["codec_name"] as? String ?? ""
             r.bits = Int(a["bits_per_raw_sample"] as? String ?? "") ?? 0
@@ -1134,11 +1191,32 @@ final class Converter {
         // damaged files: ffmpeg keeps what it can read; say so if a good part is missing (not when cut on purpose)
         guard duration > 2, !args.contains("-t") else { return }
         let got = Double(capture("ffprobe", ["-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", out.path])) ?? 0
-        if got > 0, got < duration * 0.9 {
+        // measured against the input streams that were written (a song shorter than its video isn't damage)
+        let written = Set(lengths(out).keys)
+        let wanted = lengths(input).filter { written.contains($0.key) }.values.max() ?? duration
+        if got > 0, got < min(duration, wanted) * 0.9 {
             let t = { (s: Double) in String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
             salvaged.append(L("„\(input.lastPathComponent)“ ist beschädigt: Nur \(t(got)) von \(t(duration)) ließen sich retten.",
                               "“\(input.lastPathComponent)” is damaged: only \(t(got)) of \(t(duration)) could be saved."))
         }
+    }
+
+    /// Length of the first picture and the first sound stream ("video"/"audio"), cover pictures left out
+    func lengths(_ url: URL) -> [String: Double] {
+        let out = capture("ffprobe", ["-v", "quiet", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION:stream_disposition=attached_pic",
+                                      "-of", "json", url.path])
+        let streams = ((try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any])?["streams"] as? [[String: Any]] ?? []
+        var r: [String: Double] = [:]
+        for st in streams {
+            guard let type = st["codec_type"] as? String, ["video", "audio"].contains(type), r[type] == nil,
+                  (st["disposition"] as? [String: Any])?["attached_pic"] as? Int != 1 else { continue }
+            // MKV keeps the length as a tag "00:01:23.456"
+            let tag = ((st["tags"] as? [String: Any])?["DURATION"] as? String).map { t in
+                t.split(separator: ":").reduce(0.0) { $0 * 60 + (Double($1) ?? 0) }
+            }
+            if let d = Double(st["duration"] as? String ?? "") ?? tag, d > 0 { r[type] = d }
+        }
+        return r
     }
 
     func h264(_ crf: Int) -> [String] {
@@ -1154,7 +1232,7 @@ final class Converter {
         if op.hasPrefix("custom:") { return try videoCustom(options(op), file) }
         let dir = file.deletingLastPathComponent()
         let p = probe(file)
-        if p.empty { throw Fail(Self.unreadable) }
+        if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.v.isEmpty { return try soundOnly(op, file, p) }
         let ext = Kinds.norm(file)
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
@@ -1167,9 +1245,9 @@ final class Converter {
             let okV: Set<String> = op == "mp4" ? ["h264", "hevc"] : ["h264", "hevc", "prores", "mjpeg"]
             let okA: Set<String> = op == "mp4" ? ["", "aac", "mp3", "alac", "ac3", "eac3"] : ["", "aac", "alac", "mp3", "pcm_s16le", "pcm_s24le"]
             var args = maps
-            if okV.contains(p.v) && okA.contains(p.a) {
+            if okV.contains(p.v) && p.playable && okA.contains(p.a) {
                 args += ["-c", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : [])   // remux losslessly
-            } else if okV.contains(p.v) {
+            } else if okV.contains(p.v) && p.playable {
                 args += ["-c:v", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : []) + aacArgs
             } else {
                 args = reencode
@@ -1198,7 +1276,7 @@ final class Converter {
             let filter = "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
             try produce(dir, baseName(file), "gif") { try ffmpeg(file, ["-vf", filter, "-loop", "0"], out: $0, duration: p.duration) }
 
-        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
+        case _ where Kinds.audioTargets.contains(op):
             if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
             try soundTrack(op, file, p)
 
@@ -1207,7 +1285,7 @@ final class Converter {
             let args = maps + hevc(26, tenBit: tenBit) + ["-c:a", "aac_at", "-b:a", "128k"] + fill + ["-movflags", "+faststart"]
             try produce(dir, baseName(file, L("komprimiert", "compressed")), outExt) { out in
                 try ffmpeg(file, args, out: out, duration: p.duration)
-                try requireSmaller(out, than: file, L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed."))
+                try requireSmaller(out, than: file, alreadySmall(file))
             }
 
         case "1080", "720", "480":
@@ -1235,7 +1313,7 @@ final class Converter {
     /// video formats get just the sound, things that need a picture say so
     func soundOnly(_ op: String, _ file: URL, _ p: Probe) throws {
         switch op {
-        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
+        case _ where Kinds.audioTargets.contains(op):
             try soundTrack(op, file, p)
         case "compress":
             try audio("compress", file)
@@ -1260,7 +1338,10 @@ final class Converter {
 
     /// The sound of a file in an audio format; copied when the codec already fits, re-encoded if copying fails
     func soundTrack(_ op: String, _ file: URL, _ p: Probe) throws {
-        let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+        // the cover picture goes along where the format can hold one
+        let withCover = p.cover && p.v.isEmpty && ["mp3", "m4a", "alac", "flac"].contains(op)
+        let base = withCover ? ["-map", "0:a:0", "-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic", "-map_metadata", "0"]
+                             : ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         let codec = audioCodec(op, p)
         try produce(file.deletingLastPathComponent(), baseName(file), audioExt(op)) {
             try ffmpeg(file, base + codec, out: $0, duration: p.duration,
@@ -1276,7 +1357,7 @@ final class Converter {
     func videoCustom(_ o: [String: String], _ file: URL) throws {
         let ext = Kinds.norm(file)
         let fmt = o["fmt"] ?? "same"
-        if ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r", "gif"].contains(fmt) { return try video(fmt, file) }
+        if Kinds.audioTargets.contains(fmt) || fmt == "gif" { return try video(fmt, file) }
         let container = fmt == "same" ? (["mp4", "mov", "mkv", "webm"].contains(ext) ? ext : "mp4") : fmt
         let size = o["size"] ?? ""
         let small = o["small"] == "1", mute = o["mute"] == "1"
@@ -1290,7 +1371,7 @@ final class Converter {
         default: break
         }
         let p = probe(file)
-        if p.empty { throw Fail(Self.unreadable) }
+        if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.v.isEmpty { return try soundOnly(mute ? "mute" : small ? "compress" : container, file, p) }
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
         var args = ["-map", "0:v:0"] + (mute ? [] : ["-map", "0:a:0?"]) + ["-map_metadata", "0"]
@@ -1299,7 +1380,7 @@ final class Converter {
             args += ["-c:v", "libvpx-vp9", "-crf", small ? "38" : "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]
             args += mute ? ["-an"] : ["-c:a", "libopus", "-b:a", small ? "96k" : "128k"] + fill
         } else {
-            if !small && size.isEmpty && ["h264", "hevc"].contains(p.v) {
+            if !small && size.isEmpty && ["h264", "hevc"].contains(p.v) && p.playable {
                 args += ["-c:v", "copy"] + (p.v == "hevc" ? ["-tag:v", "hvc1"] : [])
             } else {
                 args += small ? hevc(26, tenBit: tenBit) : (tenBit ? hevc(23, tenBit: true) : h264(21))
@@ -1314,7 +1395,7 @@ final class Converter {
         let name = labels.isEmpty ? baseName(file) : baseName(file, labels.joined(separator: ", "))
         try produce(file.deletingLastPathComponent(), name, container) { out in
             try ffmpeg(file, args, out: out, duration: p.duration)
-            if small && size.isEmpty { try requireSmaller(out, than: file, L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed.")) }
+            if small && size.isEmpty { try requireSmaller(out, than: file, alreadySmall(file)) }
         }
     }
 
@@ -1361,7 +1442,7 @@ final class Converter {
             }
             if fmt == ext { return try audio("compress", file) }
             let p = probe(file)
-            if p.empty { throw Fail(Self.unreadable) }
+            if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
             if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
             let codec: [String] = switch fmt {
             case "mp3": ["-c:a", "libmp3lame", "-q:a", "5"]
@@ -1375,11 +1456,11 @@ final class Converter {
         }
         let dir = file.deletingLastPathComponent()
         let p = probe(file)
-        if p.empty { throw Fail(Self.unreadable) }
+        if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
         let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         switch op {
-        case "mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r":
+        case _ where Kinds.audioTargets.contains(op):
             try soundTrack(op, file, p)
         case "compress":
             let ext = Kinds.norm(file)
@@ -1391,7 +1472,7 @@ final class Converter {
             }
             try produce(dir, baseName(file, L("komprimiert", "compressed")), outExt) { out in
                 try ffmpeg(file, base + codec + fill, out: out, duration: p.duration)
-                try requireSmaller(out, than: file, L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed."))
+                try requireSmaller(out, than: file, alreadySmall(file))
             }
         default:
             throw Fail(L("Unbekannte Audioaktion \(op)", "Unknown audio action \(op)"))
@@ -1491,13 +1572,7 @@ final class Converter {
             return
         }
         if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
-        try produce(dir, Kinds.stem(file), archiveExt(op)) { out in
-            if op == "zip", top.count == 1 {
-                try run(Self.ditto, ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", work.appendingPathComponent(top[0]).path, out.path])
-            } else {
-                try writeArchive(top, from: work, fmt: op, to: out)
-            }
-        }
+        try produce(dir, Kinds.stem(file), archiveExt(op)) { try writeArchive(top, from: work, fmt: op, to: $0) }
     }
 
     // MARK: Pages, Numbers and Keynote (and Office files through them)

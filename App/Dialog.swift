@@ -486,7 +486,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     // MARK: Expected sizes
 
-    private static let audioOnly: Set<String> = ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
+    private static let audioOnly = Set(Kinds.audioTargets)
 
     /// What is known about each file, for the sizes in the menus (empty for very many files)
     private struct Facts { var ext = "", bytes = 0.0, w = 0.0, h = 0.0, seconds = 0.0 }
