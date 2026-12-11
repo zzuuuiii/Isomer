@@ -239,6 +239,7 @@ enum IntentRunner {
                 converter.askPassword = { _, _ in password }
                 var outputs: [URL] = []
                 var problems: [String] = []
+                var locked = false
                 // every group runs; what worked is handed back even if some files failed
                 for (action, group) in jobs {
                     do {
@@ -247,14 +248,16 @@ enum IntentRunner {
                         problems.append(error.localizedDescription)
                     }
                     outputs += converter.outputs
+                    if converter.needsPassword { locked = true; break }
                 }
                 // results that are folders (slides as images, split pages): the files inside
                 let files = outputs.flatMap { u -> [URL] in
                     guard Kinds.isFolder(u) else { return [u] }
                     return Kinds.expand([u]).sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 }
-                if converter.cancelled, files.isEmpty, problems.isEmpty {
-                    problems.append(L("Die PDF ist mit einem Passwort geschützt.", "The PDF is protected with a password."))
+                if locked {
+                    problems.append(L("Eine PDF ist mit einem Passwort geschützt. Die Dateien danach wurden nicht umgewandelt.",
+                                      "A PDF is protected with a password. The files after it were not converted."))
                 }
                 if files.isEmpty, !problems.isEmpty {
                     c.resume(throwing: IntentFailure(problems.joined(separator: "\n")))

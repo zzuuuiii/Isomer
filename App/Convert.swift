@@ -27,6 +27,8 @@ final class Converter {
     private var process: Process?
     private let lock = NSLock()
     private(set) var cancelled = false
+    /// The job stopped because a PDF needed a password nobody gave (Shortcuts and the command line say so)
+    private(set) var needsPassword = false
     /// Files created by the last `perform`
     private(set) var outputs: [URL] = []
     /// Originals that produced at least one result in the last `perform`
@@ -63,6 +65,7 @@ final class Converter {
 
     func perform(_ action: String, _ input: [URL], to dir: URL? = nil) throws {
         cancelled = false
+        needsPassword = false
         outputs = []
         converted = []
         password = nil
@@ -156,7 +159,9 @@ final class Converter {
                 if let folder {
                     // same subfolder inside the result folder
                     let root = try resultRoot(folder)
-                    let sub = file.deletingLastPathComponent().path.dropFirst(folder.path.count).drop { $0 == "/" }
+                    // both resolved: /tmp and /var are links to /private/..., the listing gives the resolved path
+                    let sub = file.deletingLastPathComponent().resolvingSymlinksInPath().path
+                        .dropFirst(folder.resolvingSymlinksInPath().path.count).drop { $0 == "/" }
                     let target = sub.isEmpty ? root : root.appendingPathComponent(String(sub), isDirectory: true)
                     try fm.createDirectory(at: target, withIntermediateDirectories: true)
                     madeFolders.insert(target.standardizedFileURL)
@@ -582,7 +587,7 @@ final class Converter {
         if ext == "gif", CGImageSourceGetCount(s) > 1 {
             if op.hasPrefix("max") || op.hasPrefix("scale") { return try animatedGIF(op, file, s) }
             if op == "strip" { throw Note(L("\(file.lastPathComponent): GIFs enthalten keine Orts- oder Kameradaten.", "\(file.lastPathComponent): GIFs hold no location or camera data.")) }
-            if op == "webp" { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
+            if op == "webp", !salvaged.contains(where: { $0.contains(file.lastPathComponent) }) { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
         }
 
         switch op {
@@ -732,9 +737,10 @@ final class Converter {
         let size = o["size"] ?? ""
         let small = o["small"] == "1", strip = o["strip"] == "1"
         let changes = fmt != ext
-        // an animated GIF that stays a GIF: only the size can change without losing frames
-        if ext == "gif", fmt == "gif", !size.isEmpty, let s = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(s) > 1 {
-            return try image(size, file)
+        // animated GIFs: the paths that keep every frame
+        if ext == "gif", let s = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(s) > 1 {
+            if fmt == "gif" { return try image(!size.isEmpty ? size : small ? "compress" : "strip", file) }
+            if fmt == "webp" { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
         }
         switch [changes, !size.isEmpty, small, strip].filter({ $0 }).count {
         case 0: throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change."))
@@ -810,7 +816,7 @@ final class Converter {
             if let password, doc.unlock(withPassword: password) { return doc }
             guard let given = askPassword(file, false) else {
                 // Cancel in the password dialog stops the whole job, without an error and without asking again for the next file
-                lock.lock(); cancelled = true; lock.unlock()
+                lock.lock(); cancelled = true; needsPassword = true; lock.unlock()
                 throw Fail(L("Abgebrochen", "Cancelled"))
             }
             guard doc.unlock(withPassword: given) else { throw Fail(L("Falsches Passwort.", "Wrong password.")) }
@@ -993,7 +999,7 @@ final class Converter {
             let doc = try openPDF(file)
             // the same password for every file of this run
             if password == nil {
-                guard let new = askPassword(file, true), !new.isEmpty else { lock.lock(); cancelled = true; lock.unlock(); return }
+                guard let new = askPassword(file, true), !new.isEmpty else { lock.lock(); cancelled = true; needsPassword = true; lock.unlock(); return }
                 password = new
             }
             try produce(dir, baseName(file, L("geschützt", "protected")), "pdf") { out in
@@ -1344,8 +1350,10 @@ final class Converter {
                              : ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
         let codec = audioCodec(op, p)
         try produce(file.deletingLastPathComponent(), baseName(file), audioExt(op)) {
+            // the retry leaves the cover out: an unusual cover format is the likelier trouble
+            let plain = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
             try ffmpeg(file, base + codec, out: $0, duration: p.duration,
-                       retry: codec.contains("copy") ? base + audioCodec(op, p, copy: false) : nil)
+                       retry: codec.contains("copy") || withCover ? plain + audioCodec(op, p, copy: false) : nil)
         }
     }
 

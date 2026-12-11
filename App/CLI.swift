@@ -69,6 +69,9 @@ enum CLI {
 
     struct Usage: Error { let text: String }
 
+    /// Set when Ctrl-C or a timeout stopped the run: then no result is reported
+    nonisolated(unsafe) static var signalled: Int32?
+
     static func main(_ raw: [String]) -> Int32 {
         var args = raw
         var json = false, out: URL?, pages: String?
@@ -156,6 +159,8 @@ enum CLI {
         case "merge":
             let urls = try files(args)
             let kinds = Set(urls.map { Kinds.kind($0) })
+            // a folder: everything in it that can become PDF pages
+            if kinds.contains(.folder) { return ([("mix.mergepdf", urls)], []) }
             guard kinds.isSubset(of: [.image, .pdf, .document, .sheet, .slides]) else { throw Usage(text: "merge: only images, PDFs and documents") }
             return ([(kinds.isDisjoint(with: [.document, .sheet, .slides]) ? "any.merge" : "mix.mergepdf", urls)], [])
         case "pack":
@@ -193,7 +198,9 @@ enum CLI {
 
     /// The kind most files in the folder have among those `fits` accepts; .other if none
     static func folderKind(_ folder: URL, _ fits: (FileKind) -> Bool) -> FileKind {
-        let kinds = Kinds.expand([folder]).map { Kinds.kind($0, look: false) }.filter(fits)
+        let all = Kinds.expand([folder])
+        let look = Kinds.prefetch(all)
+        let kinds = all.map { Kinds.kind($0, look: look) }.filter(fits)
         return Dictionary(grouping: kinds) { $0 }.max { $0.value.count < $1.value.count }?.key ?? .other
     }
 
@@ -230,7 +237,7 @@ enum CLI {
         let stop = { (sig: Int32) in
             signal(sig, SIG_IGN)
             let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-            s.setEventHandler { converter.shutdown(); exit(128 + sig) }
+            s.setEventHandler { signalled = sig; converter.shutdown(); exit(128 + sig) }
             s.resume()
             return s
         }
@@ -239,6 +246,7 @@ enum CLI {
         let password = ProcessInfo.processInfo.environment["ISOMER_PASSWORD"]
         converter.askPassword = { _, _ in password }
         var outputs: [URL] = [], notes = skipped, errors: [String] = []
+        var locked = false
         for (action, group) in jobs {
             do {
                 try converter.perform(action, group, to: out)
@@ -248,9 +256,11 @@ enum CLI {
                 errors.append(error.localizedDescription)
             }
             outputs += converter.outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+            if converter.needsPassword { locked = true; break }
         }
+        if let sig = signalled { exit(128 + sig) }
         // a protected PDF without ISOMER_PASSWORD stops the job like Cancel in the password dialog
-        if converter.cancelled, outputs.isEmpty, errors.isEmpty { errors.append("The PDF is protected: set ISOMER_PASSWORD.") }
+        if locked { errors.append("A PDF is protected: set ISOMER_PASSWORD. Files after it were not converted.") }
         let error = errors.isEmpty ? nil : errors.joined(separator: "\n")
         if json {
             var o: [String: Any] = ["outputs": outputs.map(\.path), "notes": notes]
