@@ -12,6 +12,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     /// The selection as it came in (folders included)
     let files: [URL]
+    /// why only packing is offered, shown under the file name
+    private var missing: String?
     /// What gets converted: the selection with folders replaced by the files inside
     private let contents: [URL]
     private let hasFolder: Bool
@@ -38,24 +40,18 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Why the selection can't be converted: short title, an explanation for alerts and a one-line hint for the app window,
     /// nil if everything fits
     static func problem(_ urls: [URL]) -> (title: String, detail: String, hint: String)? {
-        // folders can always be packed, and what's inside them converted if it fits together
-        if urls.contains(where: Kinds.isFolder) { return nil }
-        // several files of any kind can always be packed into one archive
-        if urls.count > 1, mode(for: Set(urls.map(Kinds.kind))) == nil { return nil }
-        // any other file can at least be packed, like several files of different kinds
-        if urls.contains(where: { Kinds.kind($0) == .other }) { return nil }
-        // Pages, Numbers and Keynote files (and Office files through them) need the app
+        // every selection can at least be packed: files Isomer can't convert, mixed selections,
+        // and files that need Pages, Numbers or Keynote when those aren't installed
+        nil
+    }
+
+    /// Pages, Numbers or Keynote the selection needs and that isn't installed
+    static func missingApp(_ urls: [URL]) -> Converter.IWork? {
         let apps = Set(urls.compactMap { u -> Converter.IWork? in
             let a = Converter.IWork.handling(u)
             return a == .pages && Kinds.norm(u) != "pages" ? nil : a
         })
-        if let missing = apps.first(where: { $0.installed == nil }) {
-            return (L("Dafür braucht es \(missing.name)", "This needs \(missing.name)"),
-                    L("\(missing.name) ist kostenlos im App Store. Isomer wandelt die Dateien dann mit \(missing.name) um.",
-                      "\(missing.name) is free on the App Store. Isomer then converts the files with \(missing.name)."),
-                    L("\(missing.name) ist kostenlos im App Store", "\(missing.name) is free on the App Store"))
-        }
-        return nil
+        return apps.first { $0.installed == nil }
     }
 
     private static func mode(for kinds: Set<FileKind>) -> Mode? {
@@ -106,7 +102,14 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             mode = m2
             contents = m2 == .pack ? [] : inside
         } else {
-            let m = Self.mode(for: Set(urls.map(Kinds.kind)))
+            var m = Self.mode(for: Set(urls.map(Kinds.kind)))
+            // without Pages, Numbers or Keynote these can only be packed; the header says what's missing
+            if m != nil, let app = Self.missingApp(urls) {
+                m = nil
+                missing = L("Umwandeln braucht \(app.name), kostenlos im App Store", "Converting needs \(app.name), free on the App Store")
+            }
+            // photos and videos that are JPEG and MP4 already: nothing to convert, only packing
+            if m == .photosVideos, urls.allSatisfy({ ["jpg", "mp4"].contains(Kinds.norm($0)) }) { m = nil }
             mode = m ?? .pack
             contents = m == nil ? [] : files
         }
@@ -159,8 +162,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .image:
             // SVG can only be read, so there is no "Unchanged"
             let readOnly = !exts.isDisjoint(with: Kinds.readOnly)
-            var list = [("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("pdf", multi ? L("PDF (je Bild eine)", "PDF (one per image)") : "PDF")]
-            if multi { list.append(("merge", L("PDF (alle in einer)", "PDF (all in one)"))) }
+            var list = [("jpg", "JPEG"), ("png", "PNG"), ("heic", "HEIC"), ("webp", "WebP"), ("pdf", multi ? L("PDF je Bild", "PDF per Image") : "PDF")]
+            if multi { list.append(("merge", L("Eine PDF mit allen", "One PDF with All"))) }
             // animated GIFs are usually wanted as a video
             if exts == ["gif"] { list.append(("mp4", L("Video (MP4)", "Video (MP4)"))) }
             list += [("-", ""), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", L("ICO-Symbol", "ICO Icon"))]
@@ -367,7 +370,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         let several = files.count > 1
         let type = several ? formats : typeName(files[0])
         return FileHeader(files: files, title: several ? "\(files.count) \(countNoun)" : files[0].lastPathComponent,
-                          subtitle: [type, sizeText].compactMap { $0 }.joined(separator: " · "))
+                          subtitle: missing ?? [type, sizeText].compactMap { $0 }.joined(separator: " · "))
     }
 
     /// "JPEG, PNG" or "MP4, MP3" in selection order
@@ -392,7 +395,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     private func typeName(_ url: URL) -> String? {
+        // formats no installed app describes (MKV without a player app): at least the extension
         (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.localizedDescription
+            ?? (url.pathExtension.isEmpty ? nil : url.pathExtension.uppercased())
     }
 
     private func popup(_ items: [(String, String)], fallback: String? = nil, remember: Bool = true) -> NSPopUpButton {
@@ -519,7 +524,27 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             box.v = (d.seconds, w, h)
         }
         _ = done.wait(timeout: .now() + 2)
-        return box.v
+        return box.v.0 > 0 ? box.v : probe(url)
+    }
+
+    /// MKV, WebM, AVI and others AVFoundation can't open: asked from the bundled ffprobe
+    private static func probe(_ url: URL) -> (Double, Double, Double) {
+        guard let tool = try? Converter.tool("ffprobe") else { return (0, 0, 0) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "csv=p=0", url.path]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return (0, 0, 0) }
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        var w = 0.0, h = 0.0, seconds = 0.0
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: ",").compactMap { Double($0) }
+            if parts.count == 2 { (w, h) = (parts[0], parts[1]) } else if parts.count == 1 { seconds = parts[0] }
+        }
+        return (seconds, w, h)
     }
 
     /// Sum over all files, nil if one can't be estimated
@@ -542,8 +567,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     /// Bytes per pixel at full size and when made smaller (smaller steps also save a little harder)
-    private static let perPixel: [String: (Double, Double)] = ["jpg": (0.30, 0.22), "heic": (0.16, 0.12), "webp": (0.10, 0.07), "avif": (0.13, 0.10),
-                                                                "png": (1.6, 1.6), "tiff": (3, 3), "gif": (0.5, 0.5), "bmp": (3, 3)]
+    private static let perPixel: [String: (Double, Double)] = ["jpg": (0.24, 0.18), "heic": (0.18, 0.13), "webp": (0.05, 0.04), "avif": (0.05, 0.04),
+                                                                "png": (0.9, 0.9), "tiff": (3, 3), "gif": (0.25, 0.25), "bmp": (3, 3)]
     private static let lossy: Set<String> = ["jpg", "heic", "webp", "avif"]
 
     private func imageBytes(_ f: Facts, _ fmt: String, _ step: Double?) -> Double? {
@@ -567,7 +592,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         // from a lossy original: relative to how strongly it is already compressed (smooth pictures stay small)
         if let src = Self.perPixel[f.ext], Self.lossy.contains(f.ext) { return min(px * rate, f.bytes * k * k * rate / src.0) }
         // WebP from PNG, GIF or TIFF stays lossless at full size
-        if fmt == "webp", !smaller { return min(px * 1.2, f.bytes) * 0.75 }
+        if fmt == "webp", !smaller { return min(px * 0.9, f.bytes) * 0.55 }
         if Self.lossy.contains(fmt) { return min(px * rate, f.bytes * k * k) }
         return px * rate
     }
@@ -659,7 +684,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Formats that are compressed already and barely shrink in an archive
     private static let packed: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "gif", "webp", "avif", "mp4", "mov", "m4v", "mkv", "webm",
                                               "mp3", "m4a", "aac", "opus", "ogg", "flac", "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "dmg",
-                                              "pdf", "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub", "mobi", "azw", "azw3"]
+                                              "pdf", "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub", "mobi", "azw", "azw3",
+                                              // recordings: noise doesn't pack
+                                              "wav", "aif", "aiff", "caf"]
 
     /// "ZIP (about 12 MB)"
     private func labelPack() {
