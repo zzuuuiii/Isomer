@@ -163,7 +163,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             if multi { list.append(("merge", L("PDF (alle in einer)", "PDF (all in one)"))) }
             // animated GIFs are usually wanted as a video
             if exts == ["gif"] { list.append(("mp4", L("Video (MP4)", "Video (MP4)"))) }
-            list += [("-", ""), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", L("ICO (Symbol)", "ICO (Icon)"))]
+            list += [("-", ""), ("avif", "AVIF"), ("tiff", "TIFF"), ("gif", "GIF"), ("ico", L("ICO-Symbol", "ICO Icon"))]
             main = popup(list, fallback: single == "jpg" || readOnly ? "png" : "jpg")
             _ = row("Format:", main)
             let s = popup([], remember: false)
@@ -452,11 +452,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 setSizes([("", titled(L("Nur Ton", "Audio only"), total { audioBytes($0, m) }))])
             } else if m == "gif" {
                 // 15 frames a second, at most 720 wide, as the converter makes it
-                setSizes([("", titled(L("Automatisch", "Automatic"), total { f in
-                    guard f.w > 0, f.seconds > 0 else { return nil }
-                    let w = min(720, f.w)
-                    return f.seconds * 15 * w * (f.h * w / f.w) * 0.09
-                }))])
+                setSizes([("", titled(L("Automatisch", "Automatic"), total(gifBytes)))])
             } else {
                 setSizes(videoSizes(m), keepOriginal: m != single || on(mute))
             }
@@ -478,6 +474,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .document, .merge, .sheet, .slides, .archive, .pack, .photosVideos:
             break
         }
+        labelFormats()
         ok.isEnabled = !already
     }
 
@@ -624,13 +621,31 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Audio: the size stands right in the format menu
+    /// 15 frames a second, at most 720 wide, as the converter makes it
+    private func gifBytes(_ f: Facts) -> Double? {
+        guard f.w > 0, f.seconds > 0 else { return nil }
+        let w = min(720, f.w)
+        return f.seconds * 15 * w * (f.h * w / f.w) * 0.09
+    }
+
+    /// The expected size stands right in the format menu, for the size picked below it, the same for every kind of file
     private func labelFormats() {
-        guard mode == .audio || mode == .media else { return }
+        guard [.image, .video, .audio, .media].contains(mode) else { return }
+        let picked = chosenSize
+        let step = Double(picked.drop { !$0.isNumber })
         for item in main.itemArray {
-            guard let id = item.representedObject as? String, let name = names[id] else { continue }
-            item.title = titled(name, total { audioBytes($0, id) })
+            guard let id = item.representedObject as? String, !id.hasPrefix("pack:"), let name = names[id] else { continue }
+            let bytes: Double?
+            switch mode {
+            case .image: bytes = total { imageBytes($0, id, ["pdf", "merge", "ico", "mp4"].contains(id) ? nil : step) }
+            case .video where Self.audioOnly.contains(id): bytes = total { audioBytes($0, id) }
+            case .video where id == "gif": bytes = total(gifBytes)
+            case .video: bytes = total { videoBytes($0, step) }
+            default: bytes = total { audioBytes($0, id) }
+            }
+            item.title = titled(name, bytes)
         }
+        main.synchronizeTitleAndSelectedItem()
     }
 
     /// Every file in the selection with its size, for packing (empty for very many files)
