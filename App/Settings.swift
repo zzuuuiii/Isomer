@@ -282,7 +282,7 @@ enum Updater {
 
     private static func tell(_ title: String, _ text: String) {
         NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.messageText = title
         a.informativeText = text
         a.runModal()
@@ -291,7 +291,7 @@ enum Updater {
     /// Asked for by hand: the new version is ready, restart now or let it start next time
     private static func offerRestart(_ version: String) {
         NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.messageText = L("Isomer \(version) ist bereit", "Isomer \(version) is ready")
         a.informativeText = L("Die neue Version ersetzt diese beim Beenden.", "The new version replaces this one when Isomer quits.")
         a.addButton(withTitle: L("Jetzt neu starten", "Restart Now"))
@@ -305,7 +305,7 @@ enum Updater {
     /// Only where Isomer can't replace itself: the release page in the browser
     private static func offer(_ version: String, _ url: URL?, manual: Bool) {
         NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.messageText = L("Isomer \(version) ist da", "Isomer \(version) is available")
         a.informativeText = L("Du hast Version \(current). Isomer kann sich hier nicht selbst ersetzen, weil es nicht im Ordner „Programme“ liegt oder dir der Ordner nicht gehört.",
                               "You have version \(current). Isomer can’t replace itself here because it isn’t in Applications or the folder isn’t yours.")

@@ -310,7 +310,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     /// Alert on the window; Escape and ⌘U close it like the ones after a right-click
     private func alert(_ text: String, title: String, isError: Bool) {
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.alertStyle = isError ? .warning : .informational
         a.messageText = title
         a.informativeText = text

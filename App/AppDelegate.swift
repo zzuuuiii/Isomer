@@ -465,7 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func notice(_ title: String, _ detail: String) {
         if cli { print("HINWEIS: \(title). \(detail)"); return }
         NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.alertStyle = .informational
         a.messageText = title
         a.informativeText = detail
@@ -475,7 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func report(_ text: String, title: String, isError: Bool) {
         if cli { print((isError ? "FEHLER: " : "HINWEIS: ") + text); return }
         NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
+        let a = NSAlert.leftAligned()
         a.alertStyle = isError ? .warning : .informational
         a.messageText = title
         a.informativeText = text
@@ -487,7 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         var answer: String?
         DispatchQueue.main.sync {
             NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert()
+            let a = NSAlert.leftAligned()
             a.messageText = L("Welche Seiten?", "Which pages?")
             a.informativeText = L("\(file.lastPathComponent) hat \(count) Seiten. Zum Beispiel: 1-3, 5, 8-", "\(file.lastPathComponent) has \(count) pages. For example: 1-3, 5, 8-")
             let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
@@ -529,7 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         var answer: String?
         DispatchQueue.main.sync {
             NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert()
+            let a = NSAlert.leftAligned()
             a.messageText = new ? L("Passwort für die PDF", "Password for the PDF") : L("„\(file.lastPathComponent)“ ist geschützt", "“\(file.lastPathComponent)” is protected")
             a.informativeText = new ? L("Ohne dieses Passwort lässt sich die PDF nicht mehr öffnen.", "The PDF can’t be opened without this password.")
                                     : L("Gib das Passwort ein, mit dem sich die PDF öffnen lässt.", "Enter the password that opens the PDF.")
@@ -583,5 +583,15 @@ enum Shortcut {
         p.executableURL = URL(fileURLWithPath: "/System/Library/CoreServices/pbs")
         p.arguments = ["-update"]
         try? p.run()
+    }
+}
+
+extension NSAlert {
+    /// macOS centers short alerts and left-aligns longer ones; an empty accessory view keeps every alert left-aligned,
+    /// so all of Isomer's messages look the same
+    static func leftAligned() -> NSAlert {
+        let a = NSAlert()
+        a.accessoryView = NSView(frame: .zero)
+        return a
     }
 }
