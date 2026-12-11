@@ -298,7 +298,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
 
         if !adopted {
-            // the same window as the app window: buttons in the same place, no title, the page below them
+            // the same window as the app window: buttons and title in the same place, the page below them
             window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.toolbar = NSToolbar()
             window.toolbarStyle = .unified
@@ -319,6 +319,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             ])
             window.contentView = content
+            AppWindow.addTitle(to: window)
             window.isReleasedWhenClosed = false
             window.animationBehavior = .documentWindow
             window.delegate = self

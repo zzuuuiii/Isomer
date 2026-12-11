@@ -43,7 +43,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
         window.title = "Isomer"
-        // the page names the file in large type already; the title would only sit loose next to the window buttons
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -56,6 +55,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         window.autorecalculatesKeyViewLoop = true
         window.delegate = self
         window.contentView = stage
+        Self.addTitle(to: window)
         stage.accepts = { [weak self] files in self?.accepts(files) ?? false }
         stage.refused = { [weak self] files in self?.showRefused(files, hold: true) }
         stage.left = { [weak self] in self?.clearRefused(after: 1.6) }
@@ -82,6 +82,20 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     /// In front and active, also right after a drop from Finder (Finder is still the active app then)
     func front() { Activation.bring(window) }
+
+    /// Centered title in line with the window buttons, like a plain macOS window.
+    /// The empty toolbar would push the system title to the left, away from the middle.
+    static func addTitle(to window: NSWindow) {
+        guard let content = window.contentView, let close = window.standardWindowButton(.closeButton) else { return }
+        let label = TitleLabel(labelWithString: window.title)
+        label.font = .titleBarFont(ofSize: 0)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+        ])
+    }
 
     /// Swaps the page: old one fades out, new one fades in, the window grows or shrinks with its top edge in place
     /// Pages start below the window buttons
@@ -687,4 +701,19 @@ func ActionButton(_ title: String, _ target: AnyObject, _ action: Selector) -> N
     let b = KeyButton(title: title, target: target, action: action)
     b.controlSize = .regular
     return b
+}
+
+/// Window title that dims with the window like the system one and lets clicks through to the title bar
+final class TitleLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: window)
+        }
+        refresh()
+    }
+    @objc private func refresh() { textColor = window?.isKeyWindow == true ? .labelColor : .tertiaryLabelColor }
 }
