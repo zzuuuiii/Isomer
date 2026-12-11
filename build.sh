@@ -68,13 +68,10 @@ if [[ -d "/Applications/$NAME.app" ]]; then
   mv "/Applications/$NAME.app" "$OLD"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$OLD" 2>/dev/null || true
   # only the three newest are kept; older ones go to the Trash (unregistered first, or "Convert" shows up once per copy)
+  # An app moved to the Trash makes macOS register every app lying there again, so each goes inside a .noindex folder first
   for X in "$A"/*.app(Nom[4,-1]); do
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$X" 2>/dev/null || true
-    trash "$X" 2>/dev/null || true
-  done
-  # moving to the Trash registers a copy again
-  for X in ~/.Trash/$NAME*.app(N); do
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$X" 2>/dev/null || true
+    W="$A/${X:t:r}.noindex"; mkdir -p "$W" && mv "$X" "$W/" && trash "$W" 2>/dev/null || true
   done
 fi
 cp -R "$APP" /Applications/
