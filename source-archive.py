@@ -9,8 +9,13 @@ import os, re, shutil, subprocess, sys, time, urllib.request
 def fetch(url, path):
     """Download with a few retries: source servers answer with an error now and then.
     curl first, it trusts the system certificates (some mirrors fail Python's own store)"""
-    if subprocess.run(["curl", "-fsSL", "--retry", "4", "--retry-delay", "10", "-A", "curl/8", "-o", path, url]).returncode == 0:
-        return
+    # GNU's mirror redirector sometimes lands on a mirror with a broken certificate: then the main servers directly
+    tries = [url]
+    m = re.match(r"https?://(?:ftpmirror|ftp)\.gnu\.org/(?:gnu/)?(.*)", url)
+    if m: tries += [f"https://ftp.gnu.org/gnu/{m.group(1)}", f"https://mirrors.kernel.org/gnu/{m.group(1)}"]
+    for u in tries:
+        if subprocess.run(["curl", "-fsSL", "--retry", "4", "--retry-delay", "10", "-A", "curl/8", "-o", path, u]).returncode == 0:
+            return
     for attempt in range(5):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
