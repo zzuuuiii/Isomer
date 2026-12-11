@@ -117,7 +117,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Open windows; each right-click gets its own, open ones stay
     var dialogs: [ConvertDialog] = []
 
+    /// The app the files came from (Finder, mostly): it gets the focus back when Isomer's window closes
+    private var cameFrom: NSRunningApplication?
+
+    /// Back to where the files came from, unless another Isomer window is still in use
+    func giveBackFocus() {
+        guard !cli, dialogs.isEmpty, appWindow?.window.isVisible != true, NSApp.isActive else { return }
+        let target = cameFrom.flatMap { $0.isTerminated ? nil : $0 }
+            ?? NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
+        guard let target else { return }
+        NSApp.yieldActivation(to: target)
+        target.activate()
+    }
+
     func pick(_ urls: [URL]) {
+        if let front = NSWorkspace.shared.frontmostApplication, front != .current { cameFrom = front }
         // the same files again from Finder: their window comes back instead of a second one
         // (⌘U inside Isomer closes it, see the key monitor)
         let chosen = Set(urls.map(\.standardizedFileURL))
@@ -133,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if let problem = ConvertDialog.problem(urls) {
             notice(problem.title, problem.detail)
+            giveBackFocus()
             if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty { finish() }
             return
         }
@@ -158,12 +173,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let d = ConvertDialog(files: urls, done: { [weak self] action in
             guard let self else { return }
             self.dialogs.removeAll { $0 === made }
+            // back to Finder right away, also on Cancel, Escape and ⌘U; progress appears in its own window if needed
+            self.giveBackFocus()
             guard let action else {
                 if self.dialogs.isEmpty && self.pending == 0 && !self.busy && self.queue.isEmpty { self.finish() }
                 return
             }
-            // back to Finder, progress appears in its own window if needed
-            NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }?.activate()
             self.enqueue(Job(action: action, files: urls, outputDir: made?.outputDir))
         }) else { return }
         made = d
@@ -359,6 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 } else if let (text, isError) = message {
                     let someDone = outputs.contains { FileManager.default.fileExists(atPath: $0.path) }
                     report(text, title: Converter.outcomeTitle(job.action, isError: isError, someDone: someDone), isError: isError)
+                    giveBackFocus()
                 }
                 next()
             }
@@ -485,6 +501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if !t.isEmpty { answer = t }
             }
         }
+        // asked in the middle of a right-click job: Finder again once answered
+        DispatchQueue.main.sync { if current?.inWindow != true { giveBackFocus() } }
         return answer
     }
 
@@ -539,6 +557,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             defer { NotificationCenter.default.removeObserver(watch) }
             if closable(a, cancel: .alertSecondButtonReturn) == .alertFirstButtonReturn, !field.stringValue.isEmpty { answer = field.stringValue }
         }
+        // asked in the middle of a right-click job: Finder again once answered
+        DispatchQueue.main.sync { if current?.inWindow != true { giveBackFocus() } }
         return answer
     }
 }
