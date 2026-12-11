@@ -43,6 +43,8 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
         window.title = "Isomer"
+        // the page names the file in large type already; the title would only sit loose next to the window buttons
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         // an empty toolbar moves the window buttons further in, onto the left edge of the content
@@ -84,7 +86,8 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     /// Swaps the page: old one fades out, new one fades in, the window grows or shrinks with its top edge in place
     /// Pages start below the window buttons
     /// Lower edge of the window buttons; the pages bring their own margin
-    private let topInset: CGFloat = 33
+    static let topInset: CGFloat = 33
+    private var topInset: CGFloat { Self.topInset }
 
     private func height(of view: NSView) -> CGFloat {
         topInset + fitting(view).height

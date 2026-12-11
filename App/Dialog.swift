@@ -295,14 +295,27 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
 
         if !adopted {
-            window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            // the same window as the app window: buttons in the same place, no title, the page below them
+            window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.toolbar = NSToolbar()
+            window.toolbarStyle = .unified
+            window.titleVisibility = .hidden
             window.autorecalculatesKeyViewLoop = true
             window.level = Settings.windowLevel
             window.backgroundColor = Settings.windowBackground
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.title = "Isomer"
-            window.contentView = stack
+            let content = NSView()
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: AppWindow.topInset),
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+            window.contentView = content
             window.isReleasedWhenClosed = false
             window.animationBehavior = .documentWindow
             window.delegate = self
@@ -429,15 +442,21 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         switch mode {
         case .image:
             let fixed = ["pdf", "merge", "mp4", "ico"].contains(m)   // no size choice
-            setSizes(fixed ? [("", m == "ico" ? "256 × 256" : L("Originalgröße", "Actual Size"))] : imageSizes(m), keepOriginal: m != single || on(strip))
+            let fixedName = m == "ico" ? "256 × 256" : L("Originalgröße", "Actual Size")
+            setSizes(fixed ? [("", titled(fixedName, total { imageBytes($0, m, nil) }))] : imageSizes(m), keepOriginal: m != single || on(strip))
             size?.isEnabled = !fixed
             strip?.isEnabled = !fixed
             already = m == single && id(size).isEmpty && !on(strip)
         case .video:
             if Self.audioOnly.contains(m) {
-                setSizes([("", total { audioBytes($0, m) }.map(about) ?? L("Originalgröße", "Actual Size"))])
+                setSizes([("", titled(L("Nur Ton", "Audio only"), total { audioBytes($0, m) }))])
             } else if m == "gif" {
-                setSizes([("", L("Automatisch", "Automatic"))])
+                // 15 frames a second, at most 720 wide, as the converter makes it
+                setSizes([("", titled(L("Automatisch", "Automatic"), total { f in
+                    guard f.w > 0, f.seconds > 0 else { return nil }
+                    let w = min(720, f.w)
+                    return f.seconds * 15 * w * (f.h * w / f.w) * 0.09
+                }))])
             } else {
                 setSizes(videoSizes(m), keepOriginal: m != single || on(mute))
             }
@@ -527,12 +546,23 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     /// Bytes per pixel at full size and when made smaller (smaller steps also save a little harder)
     private static let perPixel: [String: (Double, Double)] = ["jpg": (0.30, 0.22), "heic": (0.16, 0.12), "webp": (0.10, 0.07), "avif": (0.13, 0.10),
-                                                                "png": (1.6, 1.6), "tiff": (3, 3), "gif": (0.5, 0.5)]
+                                                                "png": (1.6, 1.6), "tiff": (3, 3), "gif": (0.5, 0.5), "bmp": (3, 3)]
     private static let lossy: Set<String> = ["jpg", "heic", "webp", "avif"]
 
     private func imageBytes(_ f: Facts, _ fmt: String, _ step: Double?) -> Double? {
         let long = max(f.w, f.h)
-        guard long > 0, let bpp = Self.perPixel[fmt] else { return nil }
+        guard long > 0 else { return nil }
+        // formats with a fixed result, measured on photos
+        switch fmt {
+        case "ico": return 32_000
+        case "icns": return 160_000 * pow(min(long, 1024) / 1024, 2)
+        case "pdf", "merge":
+            // the picture goes in as it is, or as JPEG
+            return Self.lossy.contains(f.ext) ? f.bytes * 1.1 : min(f.w * f.h * 0.3, f.bytes)
+        case "mp4": return f.bytes * 0.3
+        default: break
+        }
+        guard let bpp = Self.perPixel[fmt] else { return nil }
         let k = min(step ?? long, long) / long, smaller = k < 1
         let px = f.w * f.h * k * k
         if fmt == f.ext { return f.bytes * k * k * (smaller && Self.lossy.contains(fmt) ? 0.75 : 1) }
@@ -647,12 +677,18 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         size.select(usable.first { $0.representedObject as? String == chosenSize } ?? usable.first)
     }
 
+    /// The options plus the strip with the window buttons above them
+    private var ownSize: NSSize {
+        let s = stack.fittingSize
+        return NSSize(width: s.width, height: s.height + AppWindow.topInset)
+    }
+
     private func resize() {
         if adopted { onResize?(); return }
         guard let window, window.isVisible else { return }
         stack.layoutSubtreeIfNeeded()
         var f = window.frame
-        let content = window.frameRect(forContentRect: NSRect(origin: .zero, size: stack.fittingSize))
+        let content = window.frameRect(forContentRect: NSRect(origin: .zero, size: ownSize))
         f.origin.y += f.height - content.height
         f.size = content.size
         window.setFrame(f, display: true, animate: true)
@@ -697,7 +733,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// `offset`: other open windows, so a new window doesn't sit exactly on top of the old one
     func show(offset: Int = 0) {
         window.layoutIfNeeded()
-        window.setContentSize(stack.fittingSize)
+        window.setContentSize(ownSize)
         // centered on the screen with the mouse pointer, slightly above center like macOS dialogs
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
