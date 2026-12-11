@@ -245,7 +245,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .pack:
             main = popup(Self.packTargets, fallback: "pack:zip")
             _ = row("Format:", main)
-            labelPack()
 
         case .merge:
             main = popup([("merge", L("Zu einer PDF zusammenfügen", "Merge into one PDF")), ("each", L("Je eine PDF", "One PDF Each"))], fallback: "merge")
@@ -256,7 +255,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             _ = row("Format:", main)
             main.toolTip = L("Fotos werden JPEG, Videos MP4: lässt sich überall öffnen", "Photos become JPEG, videos MP4: opens everywhere")
         }
-        labelFormats()
         // everything can also be packed as it is (a single archive only converts, packing it again makes no sense)
         if mode != .pack, hasFolder || files.count > 1 || mode != .archive, let menu = main.menu {
             menu.addItem(.separator())
@@ -266,7 +264,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 item.representedObject = id
                 menu.addItem(item)
             }
-            labelPack()
             if Settings.rememberChoice, let saved = defaults.string(forKey: "letzte.\(mode.rawValue)"), saved.hasPrefix("pack:"),
                let i = main.itemArray.firstIndex(where: { $0.representedObject as? String == saved }) { main.selectItem(at: i) }
         }
@@ -412,7 +409,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 item.representedObject = id
                 p.menu?.addItem(item)
-                if remember { names[id] = title }
             }
         }
         // never preselect the format the files already have: that would only show "Already JPEG."
@@ -480,15 +476,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .document, .merge, .sheet, .slides, .archive, .pack, .photosVideos:
             break
         }
-        labelFormats()
         ok.isEnabled = !already
     }
 
     // MARK: Expected sizes
 
     private static let audioOnly: Set<String> = ["mp3", "m4a", "wav", "flac", "aiff", "opus", "alac", "m4r"]
-    /// Format names as in the menu, before the size is added
-    private var names: [String: String] = [:]
 
     /// What is known about each file, for the sizes in the menus (empty for very many files)
     private struct Facts { var ext = "", bytes = 0.0, w = 0.0, h = 0.0, seconds = 0.0 }
@@ -654,54 +647,11 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         return f.seconds * 15 * w * (f.h * w / f.w) * 0.09
     }
 
-    /// The expected size stands right in the format menu, for the size picked below it, the same for every kind of file
-    private func labelFormats() {
-        guard [.image, .video, .audio, .media].contains(mode) else { return }
-        let picked = chosenSize
-        let step = Double(picked.drop { !$0.isNumber })
-        for item in main.itemArray {
-            guard let id = item.representedObject as? String, !id.hasPrefix("pack:"), let name = names[id] else { continue }
-            let bytes: Double?
-            switch mode {
-            // an icon is always about as big: no number needed
-            case .image where id == "ico": bytes = nil
-            case .image: bytes = total { imageBytes($0, id, ["pdf", "merge", "mp4"].contains(id) ? nil : step) }
-            case .video where Self.audioOnly.contains(id): bytes = total { audioBytes($0, id) }
-            case .video where id == "gif": bytes = total(gifBytes)
-            // MP4, MOV, MKV and WebM come out about the same size: the size menu below says it once
-            case .video: bytes = nil
-            default: bytes = total { audioBytes($0, id) }
-            }
-            item.title = titled(name, bytes)
-        }
-        main.synchronizeTitleAndSelectedItem()
-    }
-
     /// Every file in the selection with its size, for packing (empty for very many files)
     private lazy var packFacts: [(String, Int)] = {
         let all = Kinds.expand(files, limit: 20_000)
         return all.count >= 20_000 ? [] : all.map { (Kinds.norm($0), FileHeader.size(of: $0)) }
     }()
-    /// Formats that are compressed already and barely shrink in an archive
-    private static let packed: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "gif", "webp", "avif", "mp4", "mov", "m4v", "mkv", "webm",
-                                              "mp3", "m4a", "aac", "opus", "ogg", "flac", "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "dmg",
-                                              "pdf", "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub", "mobi", "azw", "azw3",
-                                              // recordings: noise doesn't pack
-                                              "wav", "aif", "aiff", "caf"]
-
-    /// "ZIP (about 12 MB)"
-    private func labelPack() {
-        guard !packFacts.isEmpty else { return }
-        for item in main.itemArray {
-            guard let id = item.representedObject as? String, id.hasPrefix("pack:"), let name = Self.packTargets.first(where: { $0.0 == id })?.1 else { continue }
-            let other = id == "pack:7z" ? 0.3 : id == "pack:tgz" ? 0.33 : 0.36
-            // plus the name and details every file gets in the archive, which is what small files mostly consist of
-            let bytes = packFacts.reduce(0.0) { $0 + Double($1.1) * (Self.packed.contains($1.0) ? 1 : other) + 120 }
-            let now = Double(packFacts.reduce(0) { $0 + $1.1 })
-            // photos, videos and PDFs barely shrink: a number the same as the original would only suggest a gain
-            item.title = titled(name, bytes < now * 0.9 ? bytes : nil)
-        }
-    }
 
     /// The size the user picked; kept while the format changes, even if a format briefly offers no sizes
     private lazy var chosenSize = Self.lastSize[mode.rawValue] ?? ""
