@@ -50,6 +50,14 @@ It replaces several tools at once: an image converter, a video and audio convert
 
 **In Shortcuts and Spotlight.** Isomer adds actions to the Shortcuts app: Convert Files, Make Files Smaller, Combine into One PDF, Pack into Archive, Protect PDF with Password and Remove PDF Password. Use them in your own shortcuts, or run them from Spotlight.
 
+**In Terminal.** For scripts and AI agents there is an `isomer` command. Link it once, then run `isomer --help`:
+
+```sh
+sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Isomer.app/Contents/Resources/isomer /usr/local/bin/isomer
+isomer formats clip.mov     # what the file can become
+isomer convert mp4 clip.mov
+```
+
 The new file is saved next to the original. The original stays as it is, and nothing is ever overwritten.
 
 ## What it converts

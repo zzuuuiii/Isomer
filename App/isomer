@@ -1,0 +1,10 @@
+#!/bin/sh
+# Isomer on the command line. Link it into a folder on your PATH, e.g.:
+#   sudo ln -sf /Applications/Isomer.app/Contents/Resources/isomer /usr/local/bin/isomer
+# Follows the link back into the app, wherever the app is.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+exec "$(cd "$(dirname "$self")/../MacOS" && pwd)/Isomer" --cli "$@"

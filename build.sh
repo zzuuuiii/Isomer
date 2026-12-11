@@ -11,7 +11,7 @@ APP="$B/$NAME.app"
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
-         App/Progress.swift App/AppDelegate.swift App/Intents.swift App/main.swift)
+         App/Progress.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
 # The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
 # (what Xcode does on its own). Whole-module, so there is a single constant-values file.
 echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery"]' > "$B/protocols.json"
@@ -42,6 +42,8 @@ else
 fi
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string $NAME" -c "Add :CFBundleIconName string $NAME" "$APP/Contents/Info.plist" >/dev/null
 python3 bundle-helpers.py "$APP"
+# `isomer` for the command line (scripts, AI agents): link it into a folder on the PATH
+cp App/isomer "$APP/Contents/Resources/isomer" && chmod +x "$APP/Contents/Resources/isomer"
 codesign -f -s - "$APP"
 echo "built: $APP ($(du -sh "$APP" | cut -f1))"
 

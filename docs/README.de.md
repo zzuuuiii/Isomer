@@ -50,6 +50,14 @@ Isomer ersetzt mehrere Programme auf einmal: Bildkonverter, Video- und Audiokonv
 
 **In Kurzbefehlen und Spotlight.** Isomer bringt Aktionen für die Kurzbefehle-App mit: Dateien umwandeln, Dateien verkleinern, Zu einer PDF zusammenfügen, In Archiv packen, PDF mit Passwort schützen und PDF-Passwort entfernen. Sie lassen sich in eigene Kurzbefehle einbauen oder direkt aus Spotlight starten.
 
+**Im Terminal.** Für Skripte und KI-Agenten gibt es den Befehl `isomer`. Einmal verlinken, dann `isomer --help` aufrufen:
+
+```sh
+sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Isomer.app/Contents/Resources/isomer /usr/local/bin/isomer
+isomer formats clip.mov     # was aus der Datei werden kann
+isomer convert mp4 clip.mov
+```
+
 Die neue Datei liegt neben dem Original. Das Original bleibt, wie es ist, und es wird nie etwas überschrieben.
 
 ## Was es umwandelt
