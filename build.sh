@@ -81,6 +81,10 @@ cp -R "$APP" /Applications/
 LS=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 $LS -u "$APP" 2>/dev/null || true   # unregister the build copy, otherwise the menu item shows up twice
 $LS -f "/Applications/$NAME.app"
+# any other copy LaunchServices still knows (Trash, disk images, old builds) adds one more "Convert" to the menu
+$LS -dump | sed -n "s/^path: *\(.*\/${NAME}[^/]*\.app\) (0x[0-9a-f]*)\$/\1/p" | sort -u | while IFS= read -r X; do
+  [[ "$X" == "/Applications/$NAME.app" ]] || $LS -u "$X" 2>/dev/null || true
+done
 /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
 /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
 echo "installed: /Applications/$NAME.app"
