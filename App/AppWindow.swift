@@ -30,7 +30,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         v.safeAreaRegions = []
         return v
     }()
-    private var refuseTimer: Timer?
     private var token = UUID()
     private var lastProgress: (Double?, Date)?
 
@@ -56,9 +55,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         window.delegate = self
         window.contentView = stage
         Self.addTitle(to: window)
-        stage.accepts = { [weak self] files in self?.accepts(files) ?? false }
-        stage.refused = { [weak self] files in self?.showRefused(files, hold: true) }
-        stage.left = { [weak self] in self?.clearRefused(after: 1.6) }
         stage.dropped = { [weak self] files in self?.open(files) }
         stage.acceptsMore = { [weak self] in self?.page != .working }
         stage.highlight.changed = { [weak self] on in self?.emptyModel.targeted = on }
@@ -190,29 +186,20 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         return true
     }
 
-    private func accepts(_ files: [URL]) -> Bool {
-        page != .working && ConvertDialog.problem(files) == nil
-    }
-
-    /// New selection: options for it, or a short hint if the files can't be converted together
+    /// New selection: options for it
     func open(_ dropped: [URL]) {
         guard page != .working, !dropped.isEmpty else { return }
-        var files: [URL] = []
-        for f in dropped where !files.contains(f) { files.append(f) }
-        // more files while the options are showing: added to the selection if they fit together
+        var seen = Set<URL>()
+        var files = dropped.filter { seen.insert($0).inserted }
+        // more files while the options are showing: added to the selection
         if page == .options, let d = dialog {
-            let new = files.filter { !d.files.contains($0) }
+            let had = Set(d.files)
+            let new = files.filter { !had.contains($0) }
             if new.isEmpty { front(); return }
-            if ConvertDialog.problem(d.files + new) == nil { files = d.files + new }
-        }
-        if ConvertDialog.problem(files) != nil {
-            if page != .empty { reset() }
-            showRefused(files, hold: false)
-            front()
-            return
+            files = d.files + new
         }
         dialog?.discard()
-        var made: ConvertDialog?
+        weak var made: ConvertDialog?   // weak: the dialog holds this closure
         guard let d = ConvertDialog(files: files, in: window, done: { [weak self] action in
             guard let self, self.dialog === made else { return }
             if let action {
@@ -238,25 +225,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         dialog = nil
         progressPage = nil
         go(to: emptyView, .empty)
-    }
-
-    /// The empty page says why these files can't be converted: as long as they are held over the window,
-    /// otherwise for a moment
-    private func showRefused(_ files: [URL], hold: Bool) {
-        guard page == .empty, let problem = ConvertDialog.problem(files) else { return }
-        refuseTimer?.invalidate()
-        emptyModel.refused = DropModel.Refusal(title: problem.title, hint: problem.hint)
-        emptyModel.refusals += 1
-        // felt on the trackpad while the files are still held over the window
-        if hold { NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now) }
-        NSAccessibility.post(element: window, notification: .announcementRequested,
-                             userInfo: [.announcement: problem.title, .priority: NSAccessibilityPriorityLevel.high.rawValue])
-        if !hold { clearRefused(after: 3) }
-    }
-
-    private func clearRefused(after delay: TimeInterval) {
-        refuseTimer?.invalidate()
-        refuseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.emptyModel.refused = nil }
     }
 
     // MARK: Converting
@@ -349,11 +317,6 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
 /// Whole window accepts drops
 final class Stage: NSView {
-    var accepts: ([URL]) -> Bool = { _ in false }
-    var refused: ([URL]) -> Void = { _ in }
-    /// Files that were refused are no longer over the window
-    var left: () -> Void = {}
-    private var refusing = false
     var dropped: ([URL]) -> Void = { _ in }
     /// false while converting
     var acceptsMore: () -> Bool = { true }
@@ -378,33 +341,15 @@ final class Stage: NSView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         // a result dragged out of this window isn't meant to come back in
         if (sender.draggingSource as? NSView)?.window === window { return [] }
-        let files = urls(sender)
-        if files.isEmpty {
-            // an image dragged straight from a browser
-            guard acceptsMore(), Incoming.offers(sender.draggingPasteboard) else { return [] }
-            highlight.isOn = true
-            return .copy
-        }
-        if accepts(files) {
-            highlight.isOn = true
-            return .copy
-        }
-        refusing = true
-        refused(files)
-        return []
+        guard acceptsMore() else { return [] }
+        // no files: an image dragged straight from a browser
+        if urls(sender).isEmpty, !Incoming.offers(sender.draggingPasteboard) { return [] }
+        highlight.isOn = true
+        return .copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         highlight.isOn = false
-        leave()
-    }
-
-    override func draggingEnded(_ sender: NSDraggingInfo) { leave() }
-
-    private func leave() {
-        guard refusing else { return }
-        refusing = false
-        left()
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { highlight.isOn }
@@ -419,7 +364,7 @@ final class Stage: NSView {
             }
             return true
         }
-        guard accepts(files) else { return false }
+        guard acceptsMore() else { return false }
         // after the drag session has ended, so Finder isn't kept waiting
         DispatchQueue.main.async { [weak self] in self?.dropped(files) }
         return true
@@ -507,28 +452,18 @@ final class Highlight: NSView {
 // MARK: - Pages
 
 final class DropModel: ObservableObject {
-    struct Refusal: Hashable {
-        var title: String
-        var hint: String
-    }
-    /// Why the dragged files can't be converted, shown in place of the usual two lines
-    @Published var refused: Refusal?
-    /// Counts refusals, each one shakes the logo once
-    @Published var refusals = 0
     /// Files that can be converted are being dragged over the window
     @Published var targeted = false
 }
 
 /// Empty window, laid out like the pages that follow: where the file and its name will be, the logo and what to do;
-/// "Open" where the other pages have their buttons. The same two lines say why files were refused.
+/// "Open" where the other pages have their buttons.
 private struct EmptyState: View {
     @ObservedObject var model: DropModel
     let choose: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let on = model.targeted
-        let refused = model.refused
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
                 ZStack {
@@ -536,19 +471,15 @@ private struct EmptyState: View {
                     Logo().foregroundStyle(Color.accentColor).opacity(on ? 1 : 0)
                 }
                 .frame(width: 48, height: 48)
-                .modifier(Shake(phase: reduceMotion ? 0 : CGFloat(model.refusals)))
-                .animation(reduceMotion ? nil : .linear(duration: 0.45), value: model.refusals)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(refused?.title ?? L("Dateien zum Umwandeln hier ablegen", "Drop Files Here to Convert"))
+                    Text(L("Dateien zum Umwandeln hier ablegen", "Drop Files Here to Convert"))
                         .font(.system(size: NSFont.systemFontSize, weight: .bold))
-                    Text(refused?.hint ?? L("Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders"))
+                    Text(L("Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders"))
                         .font(.system(size: NSFont.smallSystemFontSize))
                         .foregroundStyle(.secondary)
                 }
                 .lineLimit(1)
-                .id(refused)
-                .transition(.opacity)
             }
             HStack {
                 Spacer()
@@ -560,20 +491,6 @@ private struct EmptyState: View {
         .padding(20)
         .frame(width: AppWindow.width)
         .animation(.easeOut(duration: 0.15), value: on)
-        .animation(.easeInOut(duration: 0.18), value: refused)
-    }
-}
-
-/// Side-to-side shake that dies down, one per step of `phase`, like the login window on a wrong password
-private struct Shake: GeometryEffect {
-    var phase: CGFloat
-    var animatableData: CGFloat {
-        get { phase }
-        set { phase = newValue }
-    }
-    func effectValue(size: CGSize) -> ProjectionTransform {
-        let t = phase - phase.rounded(.down)
-        return ProjectionTransform(CGAffineTransform(translationX: 8 * (1 - t) * sin(t * .pi * 6), y: 0))
     }
 }
 

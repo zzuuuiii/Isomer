@@ -126,30 +126,30 @@ enum Updater {
             let version = (json?["tag_name"] as? String).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "vV")) }
             let assets = json?["assets"] as? [[String: Any]] ?? []
             let asset = assets.first { ($0["name"] as? String) == "Isomer.dmg" }
-            let dmg = (asset?["browser_download_url"] as? String).flatMap(URL.init(string:))
+            // only from GitHub itself
+            let dmg = (asset?["browser_download_url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
             let digest = (asset?["digest"] as? String).flatMap { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)).lowercased() : nil }
             let page = (json?["html_url"] as? String).flatMap(URL.init(string:))
             DispatchQueue.main.async {
                 let manual = answer
+                // also when offline or GitHub refuses: next try tomorrow, not on every window open
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                 guard ok, let version else {
                     finish()
                     if manual { tell(L("Keine Verbindung zu GitHub", "Couldn’t reach GitHub"), L("Versuch es später noch einmal.", "Try again later.")) }
                     return
                 }
                 guard newer(version, than: current) else {
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                     finish()
                     if manual { tell(L("Isomer ist aktuell", "Isomer is up to date"), L("Version \(current) ist die neueste.", "Version \(current) is the latest.")) }
                     return
                 }
                 if ready == version {
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                     finish()
                     if manual { offerRestart(version) }
                     return
                 }
                 guard canReplaceItself, let dmg else {
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                     finish()
                     // a version skipped once is only offered again when asked for
                     if !manual, UserDefaults.standard.string(forKey: skipped) == version { return }
@@ -190,7 +190,8 @@ enum Updater {
     private static func unpack(_ dmg: URL, version: String, digest: String?) -> String? {
         let fm = FileManager.default
         let damaged = L("Die geladene Datei ist beschädigt.", "The downloaded file is damaged.")
-        if let digest, sha256(dmg) != digest { return damaged }
+        // without a checksum from GitHub there is no telling whether the file is complete
+        guard let digest, sha256(dmg) == digest else { return damaged }
         let mount = fm.temporaryDirectory.appendingPathComponent("Isomer-Update-\(UUID().uuidString)", isDirectory: true)
         try? fm.createDirectory(at: mount, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: mount) }
@@ -203,8 +204,11 @@ enum Updater {
               info["CFBundleShortVersionString"] as? String == version else { return damaged }
         try? fm.removeItem(at: stage)
         try? fm.createDirectory(at: stage, withIntermediateDirectories: true)
-        guard tool("/usr/bin/ditto", [app.path, staged.path]),
-              tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path]) else {
+        // copied and checked under another name first: quitting halfway must not install a half-copied app
+        let part = stage.appendingPathComponent("Isomer-part.app")
+        guard tool("/usr/bin/ditto", [app.path, part.path]),
+              tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", part.path]),
+              (try? fm.moveItem(at: part, to: staged)) != nil else {
             try? fm.removeItem(at: stage)
             return damaged
         }

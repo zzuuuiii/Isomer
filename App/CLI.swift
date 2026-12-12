@@ -237,7 +237,9 @@ enum CLI {
         Kinds.prefetch(urls)
         var list: [[String: Any]] = []
         for u in urls {
-            let k = Kinds.kind(u), e = Kinds.norm(u)
+            // a folder: what the kind most files inside have can do (as convert and smaller treat it)
+            let folder = Kinds.kind(u) == .folder
+            let k = folder ? folderKind(u) { $0 != .folder && $0 != .other } : Kinds.kind(u), e = folder ? "" : Kinds.norm(u)
             var actions: [String] = []
             if [.image, .video, .audio, .pdf].contains(k), !Kinds.readOnly.contains(e) { actions.append("smaller") }
             if [.image, .pdf, .document, .sheet, .slides].contains(k) { actions.append("merge") }
@@ -246,7 +248,7 @@ enum CLI {
             if k == .image, !Kinds.readOnly.contains(e) { actions += ["image 1920", "image 1280", "image 640", "image strip"] }
             if k == .archive { actions.append("unpack") }
             actions.append("pack")
-            list.append(["file": u.path, "kind": kindName(k), "convert": targets(k, e).filter { $0 != e }, "actions": actions])
+            list.append(["file": u.path, "kind": folder ? "folder" : kindName(k), "convert": targets(k, e).filter { $0 != e }, "actions": actions])
         }
         if json {
             print(String(decoding: try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))

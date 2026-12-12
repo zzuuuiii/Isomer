@@ -265,8 +265,9 @@ extension Converter {
             markup.replaceSubrange(r, with: src.map { "<img src=\"\($0)\">" } ?? "")
         }
         // Kindle files mark chapter starts with page breaks
-        let parts = markup.components(separatedBy: "<mbp:pagebreak")
-            .map { $0.replacingOccurrences(of: #"^[^>]*>"#, with: "", options: .regularExpression) }
+        // each part after the first starts with the rest of the page break tag
+        let parts = markup.components(separatedBy: "<mbp:pagebreak").enumerated()
+            .map { $0.offset == 0 ? $0.element : $0.element.replacingOccurrences(of: #"^[^>]*>"#, with: "", options: .regularExpression) }
         var chapters: [NSAttributedString] = []
         for (i, part) in parts.enumerated() {
             if cancelled { break }

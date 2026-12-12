@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Copies ffmpeg, ffprobe, gs, pngquant and cwebp with their Homebrew libraries into <App>/Contents/Helpers,
+"""Copies ffmpeg, ffprobe, gs, pngquant, cwebp and pages2html with their Homebrew libraries into <App>/Contents/Helpers,
 rewrites the library paths and signs everything locally. Afterwards the app no longer needs Homebrew."""
-import os, shutil, subprocess, sys, glob
+import os, re, json, shutil, subprocess, sys, glob
 
 app = sys.argv[1]
 H = os.path.join(app, "Contents/Helpers")
 BIN, LIB = os.path.join(H, "bin"), os.path.join(H, "lib")
 os.makedirs(BIN, exist_ok=True); os.makedirs(LIB, exist_ok=True)
-TOOLS = ["ffmpeg", "ffprobe", "gs", "pngquant", "cwebp"]
+TOOLS = ["ffmpeg", "ffprobe", "gs", "pngquant", "cwebp", "pages2html"]
 
 def refs(path):
     out = subprocess.run(["otool", "-L", path], capture_output=True, text=True, check=True).stdout.splitlines()[1:]
@@ -56,8 +56,30 @@ for t in TOOLS:
     shutil.copy2(src, dst); os.chmod(dst, 0o755)
     fix(dst, src, "@loader_path/../lib/")
 
-gs_share = glob.glob("/opt/homebrew/Cellar/ghostscript/*/share/ghostscript")[-1]
-shutil.copytree(gs_share, os.path.join(app, "Contents/Resources/ghostscript"), dirs_exist_ok=True)
+# Ghostscript's resources, from the same version as the copied gs. Without fonts/: the old URW fonts (8.11)
+# that Fontmap.GS no longer points to, Resource/Font has their current versions.
+gs_share = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("gs", path="/opt/homebrew/bin")))), "share/ghostscript")
+shutil.copytree(gs_share, os.path.join(app, "Contents/Resources/ghostscript"), dirs_exist_ok=True, ignore=lambda d, n: ["fonts"] if d == gs_share else [])
+
+def formula_rb(f, j):
+    """The formula's Ruby source for the "Also:" lines: from the local tap, or from GitHub (Homebrew without homebrew-core).
+    Only optional here, source-archive.py loads it again and stops if that fails."""
+    rb = subprocess.run(["brew", "cat", f], capture_output=True, text=True).stdout
+    if rb: return rb
+    try:
+        url = f"https://raw.githubusercontent.com/Homebrew/homebrew-core/{j['tap_git_head']}/{j['ruby_source_path']}"
+        return subprocess.run(["curl", "-fsSL", "--retry", "3", url], capture_output=True, text=True, check=True).stdout
+    except Exception as e:
+        print("  no formula for", f, e); return ""
+
+def source_url(s):
+    """Download link for the upstream source: git checkouts (like x264) as an archive of exactly that revision"""
+    url, rev = s["url"], s.get("revision")
+    if url.endswith(".git") and rev:
+        base = url[:-4]
+        if "github.com" in base: return f"{base}/archive/{rev}.tar.gz"
+        return f"{base}/-/archive/{rev}/{base.split('/')[-1]}-{rev}.tar.gz"   # GitLab (code.videolan.org)
+    return url
 
 # Ship the licenses of all bundled packages (GPL/AGPL require it) and write an overview
 LIC = os.path.join(app, "Contents/Resources/Licenses")
@@ -72,28 +94,35 @@ for src in sources:
 rows = []
 for f, d in sorted(formulas.items()):
     files = [x for x in os.listdir(d) if any(k in x.lower() for k in ("licen", "copying", "notice", "copyright"))]
+    # some packages (leptonica) only have the license in their README
+    files = files or [x for x in os.listdir(d) if x.lower() in ("readme", "readme.md", "readme.txt")]
+    if not files:
+        print("No license text for", f); sys.exit(1)
     os.makedirs(os.path.join(LIC, f), exist_ok=True)
     for x in files:
         shutil.copy2(os.path.join(d, x), os.path.join(LIC, f, x))
-    info = subprocess.run(["brew", "info", "--json=v2", f], capture_output=True, text=True).stdout
-    try:
-        import json
-        j = json.loads(info)["formulae"][0]
-        url = j["urls"]["stable"]["url"]
-        installed = os.path.basename(d).split("_")[0]
-        stable = j["versions"]["stable"]
-        if stable != installed: url = url.replace(stable, installed)   # source for the bundled version
-        rows.append((f, os.path.basename(d), j.get("license") or "?", j.get("homepage") or "", url))
-    except Exception:
-        rows.append((f, os.path.basename(d), "?", "", ""))
+    j = json.loads(subprocess.run(["brew", "info", "--json=v2", f], capture_output=True, text=True).stdout)["formulae"][0]
+    url = source_url(j["urls"]["stable"])
+    installed = os.path.basename(d).split("_")[0]
+    stable = j["versions"]["stable"]
+    if stable != installed:   # source for the bundled version (also in tags without dots, like gs10081)
+        url = url.replace(stable, installed).replace(stable.replace(".", ""), installed.replace(".", ""))
+    also = re.findall(r'resource "[^"]+" do\s*\n\s*url "([^"]+)"', formula_rb(f, j))
+    rows.append((f, os.path.basename(d), j.get("license") or "?", j.get("homepage") or "", url, also))
 with open(os.path.join(LIC, "Overview.txt"), "w") as out:
-    out.write("Isomer contains these free programs and libraries unmodified (built by Homebrew).\n")
+    out.write("Isomer is free software under the GPL-3.0 (LICENSE in this folder), source: https://github.com/zzuuuiii/isomer\n\n")
+    out.write("It contains these free programs and libraries, built by Homebrew and unchanged apart from their library paths.\n")
     out.write("License texts are in the folders of the same name. The complete source code of these exact versions,\n")
     out.write("including the Homebrew build recipes, is attached to every release as Isomer-Source.zip:\n")
     out.write("https://github.com/zzuuuiii/isomer/releases\n")
     out.write("Upstream source for each package: under Source.\n\n")
-    for f, v, l, h, u in rows:
-        out.write(f"{f} {v}\n  License: {l}\n  Website: {h}\n  Source: {u}\n\n")
+    for f, v, l, h, u, also in rows:
+        out.write(f"{f} {v}\n  License: {l}\n  Website: {h}\n  Source: {u}\n")
+        # extra files the formula builds with (libraries, fonts, test data), also in the same folder of Isomer-Source.zip
+        for r in also:
+            out.write(f"  Also: {r.rstrip('/').split('/')[-1]} ({r})\n")
+        out.write("\n")
+shutil.copy2(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "LICENSE"), os.path.join(LIC, "LICENSE"))
 print(f"Licenses: {len(rows)} packages")
 
 # Check: nothing may point to Homebrew anymore
@@ -101,5 +130,7 @@ bad = [(f, r) for f in glob.glob(BIN + "/*") + glob.glob(LIB + "/*") for r in re
 if bad:
     print("Remaining Homebrew references:", bad[:5]); sys.exit(1)
 for f in glob.glob(LIB + "/*") + glob.glob(BIN + "/*"):
+    # without local symbols (debugging only), then signed again
+    subprocess.run(["strip", "-x", f], check=True, capture_output=True)
     subprocess.run(["codesign", "-f", "-s", "-", f], check=True, capture_output=True)
 print(f"Helpers: {len(TOOLS)} programs, {len(copied)} libraries")

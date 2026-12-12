@@ -37,19 +37,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Folder picked on "Convert" when "Ask Where to Save" is on
     private(set) var outputDir: URL?
 
-    /// Why the selection can't be converted: short title, an explanation for alerts and a one-line hint for the app window,
-    /// nil if everything fits
-    static func problem(_ urls: [URL]) -> (title: String, detail: String, hint: String)? {
-        // every selection can at least be packed: files Isomer can't convert, mixed selections,
-        // and files that need Pages, Numbers or Keynote when those aren't installed
-        nil
-    }
-
     /// Pages, Numbers or Keynote the selection needs and that isn't installed
     static func missingApp(_ urls: [URL]) -> Converter.IWork? {
         let apps = Set(urls.compactMap { u -> Converter.IWork? in
+            // .pages documents are read without Pages too (libetonyek)
             let a = Converter.IWork.handling(u)
-            return a == .pages && Kinds.norm(u) != "pages" ? nil : a
+            return a == .pages ? nil : a
         })
         return apps.first { $0.installed == nil }
     }
@@ -78,7 +71,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     /// nil if there is nothing to convert for the selection (reason: `problem`)
     init?(files urls: [URL], in host: NSWindow? = nil, done: @escaping (String?) -> Void) {
-        guard !urls.isEmpty, Self.problem(urls) == nil else { return nil }
+        guard !urls.isEmpty else { return nil }
         files = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         hasFolder = files.contains(where: Kinds.isFolder)
         if hasFolder {
@@ -103,8 +96,6 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             var m2 = m ?? .pack
             // spreadsheets or presentations without Numbers or Keynote: only packing
             if [.sheet, .slides].contains(m2), inside.contains(where: { Converter.IWork.handling($0)?.installed == nil }) { m2 = .pack }
-            // .pages documents without Pages: the same
-            if m2 == .document, Self.missingApp(inside) != nil { m2 = .pack }
             mode = m2
             contents = m2 == .pack ? [] : inside
         } else {
@@ -212,7 +203,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                      ("-", ""), ("jpg", L("In Bilder umwandeln", "Convert to Images")), ("docx", L("In Word umwandeln", "Convert to Word")),
                      ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
             // protected PDFs can lose their password, the others get one
-            let locked = (contents.isEmpty ? files : contents).map { PDFDocument(url: $0)?.isEncrypted == true }
+            // the first PDFs are enough: opening thousands would hold up the window
+            let locked = contents.prefix(50).map { PDFDocument(url: $0)?.isEncrypted == true }
             if locked.contains(false) { list.append(("lock", L("Mit Passwort schützen", "Protect with Password"))) }
             if locked.contains(true) { list.append(("unlock", L("Passwort entfernen", "Remove Password"))) }
             main = popup(list, fallback: locked.contains(false) ? "compress" : "unlock")
@@ -745,8 +737,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             return "pdf.\(m)"
         case .document: return "doc.\(m)"
         case .sheet, .slides: return "app.\(m)"
-        case .archive: return "arc.\(m)"
-        case .pack: return "arc.\(m)"
+        case .archive, .pack: return "arc.\(m)"
         case .merge:
             // Word, spreadsheets and presentations are turned into PDF pages first
             let docs = contents.contains { [.document, .sheet, .slides].contains(Kinds.kind($0)) }
@@ -777,7 +768,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         whenActive { [self] in
             Activation.bring(window)
             // no blue focus ring on open; only the page field gets the cursor right away
-            window.makeFirstResponder(mode == .pdf && id(main) == "pick" ? pages : nil)
+            focus()
         }
     }
 
@@ -798,7 +789,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     func applyLevel() { if !adopted { window.level = Settings.windowLevel } }
 
     @objc private func okPressed() {
-        guard ok.isEnabled, !answered, window.attachedSheet == nil else { return }
+        // not after Cancel: Return while the window is still fading out
+        guard ok.isEnabled, !answered, !fading, window.attachedSheet == nil else { return }
         guard Settings.askWhere else { return commit() }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -815,7 +807,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     private func commit() {
-        guard !answered else { return }
+        guard !answered, !fading else { return }
         answered = true
         if Settings.rememberChoice { defaults.set(id(main), forKey: "letzte.\(mode.rawValue)") }
         if size?.isEnabled == true { Self.lastSize[mode.rawValue] = id(size) }
@@ -856,11 +848,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         })
     }
 
-    func windowWillClose(_ notification: Notification) {
-        guard !answered else { return }
-        answered = true
-        done(nil)
-    }
+    func windowWillClose(_ notification: Notification) { dismiss() }
 }
 
 extension ConvertDialog: NSTextFieldDelegate {

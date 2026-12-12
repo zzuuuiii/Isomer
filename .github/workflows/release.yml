@@ -1,4 +1,4 @@
-# Builds Isomer with the current converters (FFmpeg, Ghostscript, pngquant, libwebp), tests it and publishes a release.
+# Builds Isomer with the current converters (FFmpeg, Ghostscript, pngquant, libwebp, libetonyek), tests it and publishes a release.
 # - On the 1st of each month: only if a converter has a new version. The release is then "<version>.<n>".
 # - By hand (Actions > Release > Run workflow): builds the version in App/Info.plist; publishes if "publish" is ticked.
 #   With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch (e.g. beta), which
@@ -45,7 +45,7 @@ jobs:
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
 
       - name: Converters
-        run: brew update --quiet && brew install ffmpeg ghostscript pngquant webp
+        run: brew update --quiet && brew install ffmpeg ghostscript pngquant webp libetonyek
 
       - name: Build
         run: ./build.sh --no-install
@@ -83,7 +83,7 @@ jobs:
               parts = num(last)
               n = parts[len(num(base))] + 1 if num(last)[:len(num(base))] == num(base) and len(parts) > len(num(base)) else 1
               version, go = f"{base}.{n}", True
-              main = [c for c in changed if c.split()[0] in ("ffmpeg", "ghostscript", "pngquant", "webp")]
+              main = [c for c in changed if c.split()[0] in ("ffmpeg", "ghostscript", "pngquant", "webp", "libetonyek")]
               notes = "Updated the built-in converters" + (": " + ", ".join(main or changed[:6]) if before else "") + "."
           if not notes: notes = f"Isomer {version}"
           if os.environ.get("BETA") == "true":
@@ -125,8 +125,11 @@ jobs:
           "$RUN" --run "vid.custom:fmt=same;size=480;small=1" film.mp4
           "$RUN" --run "vid.custom:fmt=webm;size=" film.mp4
           "$RUN" --run "aud.custom:fmt=mp3" ton.wav
+          # a Pages document without Pages (libetonyek); test file from LibreOffice's own tests
+          curl -fsSL -o brief.pages https://raw.githubusercontent.com/LibreOffice/core/aa3d62173be3b0621f87e77f34c65e59825a1a40/writerperfect/qa/unit/data/writer/libetonyek/pass/Pages_5.pages
+          "$RUN" --run doc.docx brief.pages
           ls -la
-          for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
+          for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3 brief.docx; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
           ls | grep -q "film (480p" || { echo "missing: smaller video"; exit 1; }
           # the command line: wrapper script, JSON and a conversion
           CLI="$APP/Contents/Resources/isomer"

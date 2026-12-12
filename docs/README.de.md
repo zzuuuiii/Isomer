@@ -52,7 +52,7 @@ Die neue Datei liegt neben dem Original. Es wird nie etwas überschrieben.
 - Bilder, Videos, Audio und PDFs lassen sich verkleinern, auch alle auf einmal.
 - Bei Fotos lassen sich Ort und Kameradaten entfernen, bei Videos der Ton.
 - Verschiedene Dateien passen zusammen, wo es Sinn ergibt, etwa Bilder, PDFs und Dokumente zu einer PDF.
-- Gescannte PDFs werden mit Texterkennung gelesen. Tabellen und Präsentationen brauchen Numbers oder Keynote (kostenlos im App Store).
+- Gescannte PDFs werden mit Texterkennung gelesen. Tabellen und Präsentationen brauchen Numbers oder Keynote (kostenlos im App Store). Pages-Dokumente gehen auch ohne Pages, dann aber ohne Bilder und genaues Layout.
 
 ## Installieren
 
@@ -78,6 +78,6 @@ Isomer wandelt alles auf dem Mac um, geht auch offline und hat kein Konto. Onlin
 
 ## Lizenz
 
-GPL-3.0. Isomer enthält [FFmpeg](https://ffmpeg.org) (GPL), [Ghostscript](https://ghostscript.com) (AGPL), [pngquant](https://pngquant.org) (GPL) und [libwebp](https://chromium.googlesource.com/webm/libwebp) (BSD). Deren Lizenztexte liegen in der App unter `Contents/Resources/Licenses`, ihr Quellcode hängt als `Isomer-Source.zip` an jeder Version.
+GPL-3.0. Isomer enthält [FFmpeg](https://ffmpeg.org) (GPL), [Ghostscript](https://ghostscript.com) (AGPL), [pngquant](https://pngquant.org) (GPL), [libwebp](https://chromium.googlesource.com/webm/libwebp) (BSD) und [libetonyek](https://wiki.documentfoundation.org/DLP/Libraries/libetonyek) (MPL). Deren Lizenztexte liegen in der App unter `Contents/Resources/Licenses`, ihr Quellcode hängt als `Isomer-Source.zip` an jeder Version.
 
-Selbst bauen: `./build.sh` (braucht Xcode und Homebrew mit `ffmpeg`, `ghostscript`, `pngquant` und `webp`).
+Selbst bauen: `./build.sh` (braucht Xcode und Homebrew mit `ffmpeg`, `ghostscript`, `pngquant`, `webp` und `libetonyek`).

@@ -117,7 +117,7 @@ final class Converter {
             resultRoots[folder] = r
             return r
         }
-        defer { for r in resultRoots.values { dropIfEmpty(r) } }
+        defer { for r in resultRoots.values { dropIfEmpty(r, subfolders: true) } }
 
         if action == "any.merge" {
             let all = files.map(\.file)
@@ -276,10 +276,9 @@ final class Converter {
         return suffix.map { "\(b) (\($0))" } ?? b
     }
 
-    /// Writes to a hidden file in the same folder first and renames on success,
+    /// Writes into a hidden folder next to the result first and moves the file out on success,
     /// so partial files never show up in Finder.
-    @discardableResult
-    func produce(_ dir: URL, _ name: String, _ ext: String, _ body: (URL) throws -> Void) throws -> URL {
+    func produce(_ dir: URL, _ name: String, _ ext: String, _ body: (URL) throws -> Void) throws {
         let dir = madeFolders.contains(dir.standardizedFileURL) ? dir : (outputDir ?? dir)
         // own hidden folder, so leftovers from helper tools are reliably removed too
         let work = dir.appendingPathComponent(".umwandeln-\(UUID().uuidString)", isDirectory: true)
@@ -296,7 +295,6 @@ final class Converter {
         let final = freeURL(dir, name, ext)
         try fm.moveItem(at: tmp, to: final)
         outputs.append(final)
-        return final
     }
 
     func alreadySmall(_ file: URL) -> String {
@@ -311,7 +309,14 @@ final class Converter {
     func size(_ url: URL) -> Int { (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
 
     /// Remove our own, still empty result folder again after cancelling
-    func dropIfEmpty(_ dir: URL) {
+    /// Removes a folder Isomer made if nothing ended up in it (with subfolders: empty ones inside it first)
+    func dropIfEmpty(_ dir: URL, subfolders: Bool = false) {
+        if subfolders {
+            for sub in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            where (try? sub.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                dropIfEmpty(sub, subfolders: true)
+            }
+        }
         if (try? fm.contentsOfDirectory(atPath: dir.path).isEmpty) == true { try? fm.removeItem(at: dir) }
     }
 
@@ -343,7 +348,7 @@ final class Converter {
         throw Fail(L("Isomer ist unvollständig installiert (\(name) fehlt). Bitte Isomer neu laden und installieren.", "Isomer is incompletely installed (\(name) is missing). Please download and install Isomer again."))
     }
 
-    /// Runs a program; stdout lines go to onLine, error text is returned.
+    /// Runs a program; stdout lines go to onLine, error text goes to the log and into a readable message.
     @discardableResult
     func run(_ tool: String, _ args: [String], okCodes: Set<Int32> = [0], in cwd: URL? = nil, onLine: ((String) -> Void)? = nil) throws -> Int32 {
         let p = Process()
@@ -353,7 +358,7 @@ final class Converter {
         if tool == "gs", p.executableURL!.path.hasPrefix(Converter.helpers.path) {
             let share = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ghostscript").path
             var env = ProcessInfo.processInfo.environment
-            env["GS_LIB"] = ["Resource/Init", "lib", "Resource/Font", "fonts", "iccprofiles"].map { "\(share)/\($0)" }.joined(separator: ":")
+            env["GS_LIB"] = ["Resource/Init", "lib", "Resource/Font", "iccprofiles"].map { "\(share)/\($0)" }.joined(separator: ":")
             p.environment = env
         }
         if tool == "/usr/bin/tar" {
@@ -387,11 +392,15 @@ final class Converter {
                     buffer.removeSubrange(buffer.startIndex...nl)
                 }
             }
+            if !buffer.isEmpty { onLine(String(decoding: buffer, as: UTF8.self)) }   // last line without a line break
         } else {
             _ = out.fileHandleForReading.readDataToEndOfFile()
         }
         p.waitUntilExit()
         err.fileHandleForReading.readabilityHandler = nil
+        // what the handler hasn't read yet: often the actual error, written just before the exit
+        let rest = err.fileHandleForReading.readDataToEndOfFile()
+        errQueue.sync { errData.append(rest) }
         lock.lock(); process = nil; lock.unlock()
         if cancelled { throw Fail(L("Abgebrochen", "Cancelled")) }
         if !okCodes.contains(p.terminationStatus) {
@@ -888,6 +897,9 @@ final class Converter {
             }
         }
         outputDir = dir
+        // the last fifth of the bar, instead of starting at 0 again
+        progress = { p in outer(p.map { 0.8 + $0 * 0.2 }) }
+        defer { progress = outer }
         try mergePDF(parts, dir: dir ?? files[0].deletingLastPathComponent(), name: name)
         if !outputs.isEmpty { converted = files }
     }
@@ -1677,17 +1689,21 @@ final class Converter {
             set dst to item 2 of argv
             set wasRunning to application id "\(id)" is running
             set d to missing value
+            set mine to false
             set f to (POSIX file src) as alias
             tell application id "\(id)"
                 try
                     with timeout of 900 seconds
+                        -- a document the user already has open is left open (with their unsaved changes)
+                        set before to count of documents
                         set d to open f
                         if d is missing value then error "not opened" number -43
+                        set mine to (count of documents) > before
                         \(how)
                     end timeout
-                    close d saving no
+                    if mine then close d saving no
                 on error e number n
-                    if d is not missing value then close d saving no
+                    if mine then close d saving no
                     if not wasRunning then quit saving no
                     error e number n
                 end try
@@ -1758,21 +1774,38 @@ final class Converter {
         if Kinds.norm(input) == op { throw Note(L("\(input.lastPathComponent) ist schon in diesem Format.", "\(input.lastPathComponent) is already in this format.")) }
         let dir = input.deletingLastPathComponent()
         defer { cleanUpBooks() }
-        // Pages: exported by Pages itself; for the other formats it goes through Word first
-        if op == "pages" || (Kinds.norm(input) == "pages" && ["pdf", "docx", "epub", "rtf", "txt"].contains(op)) {
+        // Pages: exported by Pages itself; for the other formats it goes through Word first.
+        // Without Pages, libetonyek reads text, formatting and tables (no pictures, no exact page layout).
+        let isPages = Kinds.norm(input) == "pages", hasPages = IWork.pages.installed != nil
+        if op == "pages" || (isPages && hasPages && ["pdf", "docx", "epub", "rtf", "txt"].contains(op)) {
             try produce(dir, baseName(input), op) { try iwork(.pages, input, op, to: $0) }
             return
         }
         var file = input
-        if Kinds.norm(input) == "pages" {
+        if isPages {
             let tmp = fm.temporaryDirectory.appendingPathComponent("Isomer-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: tmp) }
-            file = tmp.appendingPathComponent(baseName(input)).appendingPathExtension("docx")
-            try iwork(.pages, input, "docx", to: file)
+            file = tmp.appendingPathComponent(baseName(input)).appendingPathExtension(hasPages ? "docx" : "html")
+            if hasPages { try iwork(.pages, input, "docx", to: file) } else { try pagesToHTML(input, to: file) }
             return try documentFrom(file, op, named: baseName(input), in: dir)
         }
         try documentFrom(file, op, named: baseName(input), in: dir)
+    }
+
+    /// A .pages document as HTML, read by libetonyek (for Macs without Pages)
+    func pagesToHTML(_ file: URL, to out: URL) throws {
+        let unreadable = L("Isomer kann \(file.lastPathComponent) ohne Pages nicht lesen. Mit Pages (kostenlos im App Store) klappt es.",
+                           "Isomer can't read \(file.lastPathComponent) without Pages. With Pages (free on the App Store) it works.")
+        let tool = try Converter.tool("pages2html")
+        var html = ""
+        do { try run(tool, [file.path]) { html += $0 + "\n" } } catch is Fail where !cancelled { throw Fail(unreadable) }
+        // a document libetonyek doesn't understand comes out without any text
+        let body = html.range(of: "<body").map { String(html[$0.upperBound...]) } ?? ""
+        let text = body.replacingOccurrences(of: "<[^>]*>|&nbsp;", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw Fail(unreadable) }
+        try html.write(to: out, atomically: false, encoding: .utf8)
     }
 
     private func documentFrom(_ file: URL, _ op: String, named name: String, in dir: URL) throws {

@@ -84,7 +84,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         converter.shutdown()
-        if !cli, !managedByLattice { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
+        // a waiting update only if updates are switched on, or the user just chose "Restart Now"
+        if !cli, !managedByLattice, Settings.checkUpdates || Updater.relaunchAfterQuit { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
         try? FileManager.default.removeItem(at: Incoming.folder)
     }
 
@@ -147,12 +148,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             w.open(urls)
             return
         }
-        if let problem = ConvertDialog.problem(urls) {
-            notice(problem.title, problem.detail)
-            giveBackFocus()
-            if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty { finish() }
-            return
-        }
         // preview loaded first, so the header is complete when the window appears and doesn't change right after
         let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         pending += 1
@@ -171,9 +166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var loading: [Set<URL>] = []
 
     private func openDialog(_ urls: [URL]) {
-        var made: ConvertDialog?
+        weak var made: ConvertDialog?   // weak: the dialog holds this closure
         guard let d = ConvertDialog(files: urls, done: { [weak self] action in
             guard let self else { return }
+            let outputDir = made?.outputDir
             self.dialogs.removeAll { $0 === made }
             // back to Finder right away, also on Cancel, Escape and ⌘U; progress appears in its own window if needed
             self.giveBackFocus()
@@ -181,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if self.dialogs.isEmpty && self.pending == 0 && !self.busy && self.queue.isEmpty { self.finish() }
                 return
             }
-            self.enqueue(Job(action: action, files: urls, outputDir: made?.outputDir))
+            self.enqueue(Job(action: action, files: urls, outputDir: outputDir))
         }) else {
             // nothing usable came (e.g. an empty selection): don't stay open invisibly
             if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && appWindow == nil { finish() }
@@ -469,16 +465,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     // MARK: Dialogs
-
-    func notice(_ title: String, _ detail: String) {
-        if cli { print("HINWEIS: \(title). \(detail)"); return }
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert.leftAligned()
-        a.alertStyle = .informational
-        a.messageText = title
-        a.informativeText = detail
-        closable(a)
-    }
 
     func report(_ text: String, title: String, isError: Bool) {
         if cli { print((isError ? "FEHLER: " : "HINWEIS: ") + text); return }

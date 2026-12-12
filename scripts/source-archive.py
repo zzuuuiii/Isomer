@@ -3,7 +3,7 @@
 Run right after build.sh, with the same Homebrew state:
   python3 scripts/source-archive.py ~/Library/Caches/Isomer.noindex/Isomer.app
 Creates Isomer-Source.zip next to the app (or in the folder given as second argument): the upstream source archive of every bundled version
-plus the Homebrew formula used to build it (build flags and patches). Upload it to the release."""
+plus the Homebrew formula used to build it (build flags and patches) and the extra files it builds with. Upload it to the release."""
 import os, re, shutil, subprocess, sys, time, urllib.request
 
 def fetch(url, path):
@@ -27,6 +27,15 @@ def fetch(url, path):
             print("  retry", os.path.basename(path), e)
             time.sleep(10 * (attempt + 1))
 
+def formula_rb(f):
+    """The Homebrew formula as Ruby source: from the local tap, or from GitHub at the commit the installed formula came from"""
+    rb = subprocess.run(["brew", "cat", f], capture_output=True, text=True).stdout
+    if rb: return rb
+    import json
+    j = json.loads(subprocess.run(["brew", "info", "--json=v2", f], capture_output=True, text=True).stdout)["formulae"][0]
+    url = f"https://raw.githubusercontent.com/Homebrew/homebrew-core/{j['tap_git_head']}/{j['ruby_source_path']}"
+    return subprocess.run(["curl", "-fsSL", "--retry", "4", url], capture_output=True, text=True, check=True).stdout
+
 app = os.path.abspath(sys.argv[1])
 overview = os.path.join(app, "Contents/Resources/Licenses/Overview.txt")
 out = os.path.join(os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.dirname(app), "Isomer-Source")
@@ -36,13 +45,22 @@ entries = re.findall(r"^(\S+) (\S+)\n  License: .*\n  Website: .*\n  Source: (.*
 missing = []
 for formula, version, url in entries:
     d = os.path.join(out, f"{formula}-{version}"); os.makedirs(d)
-    rb = subprocess.run(["brew", "cat", formula], capture_output=True, text=True).stdout
+    rb = formula_rb(formula)
     open(os.path.join(d, f"{formula}.rb"), "w").write(rb)
     if not url.strip():
         missing.append(formula); continue
     name = url.rstrip("/").split("/")[-1].split("?")[0]
     print("loading", formula, name)
     fetch(url, os.path.join(d, name))
+    # a web page instead of the source (a git link, a broken mirror) must not end up in the archive
+    with open(os.path.join(d, name), "rb") as f:
+        head = f.read(512).lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+        print("Not a source archive:", url); sys.exit(1)
+    # extra files the formula builds with (resource blocks: liblangtag in libetonyek, fonts in ghostscript)
+    for res, rurl in re.findall(r'resource "([^"]+)" do\s*\n\s*url "([^"]+)"', rb):
+        print("loading", formula, "resource", res)
+        fetch(rurl, os.path.join(d, rurl.rstrip("/").split("/")[-1].split("?")[0]))
     # patches referenced by URL in the formula
     for i, p in enumerate(re.findall(r'patch[^\n]*do\s*\n\s*url "([^"]+)"', rb)):
         fetch(p, os.path.join(d, f"patch-{i + 1}.diff"))
