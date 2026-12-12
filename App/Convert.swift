@@ -586,7 +586,8 @@ final class Converter {
         defer { try? fm.removeItem(at: tmp) }
         try write(img, to: tmp, ext: "png", quality: nil)
         var args = ["-quiet", "-mt", "-metadata", "icc"]
-        args += lossless ? ["-lossless", "-z", "9"] : ["-q", String(Int((quality ?? 0.85) * 100)), "-sharp_yuv"]
+        // lossless level 6: level 9 takes three to four times as long for large photos and saves next to nothing
+        args += lossless ? ["-lossless", "-z", "6"] : ["-q", String(Int((quality ?? 0.85) * 100)), "-sharp_yuv"]
         try run("cwebp", args + [tmp.path, "-o", url.path])
     }
 
