@@ -96,9 +96,13 @@ final class Converter {
         default: [.image, .pdf]
         }
         var files: [(file: URL, folder: URL?)] = []
+        var tooMany: [String] = []
         for u in sorted {
             if Kinds.isFolder(u) {
-                let all = Kinds.expand([u])
+                let all = Kinds.expand([u], limit: 100_000)
+                // said instead of silently leaving files out
+                if all.count >= 100_000 { tooMany.append(L("„\(u.lastPathComponent)“ enthält sehr viele Dateien: Nur die ersten 100 000 wurden umgewandelt.",
+                                                             "“\(u.lastPathComponent)” holds very many files: only the first 100,000 were converted.")) }
                 let look = Kinds.prefetch(all)
                 let inside = all.filter { wanted.contains(Kinds.kind($0, look: look)) }
                     .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
@@ -143,7 +147,7 @@ final class Converter {
         }
 
         var problems: [(file: String, reason: String)] = []
-        var notes: [String] = []
+        var notes: [String] = tooMany
         var small: [String] = []   // "already well compressed", one line for many
         for (i, (file, folder)) in files.enumerated() {
             if cancelled { return }
@@ -231,6 +235,18 @@ final class Converter {
         }
     }
 
+    /// With a single file its name stands above the message already: "Film.mov: Can't read it" becomes "Can't read it"
+    static func withoutName(_ text: String, files: [URL]) -> String {
+        guard files.count == 1, !Kinds.isFolder(files[0]) else { return text }
+        let prefix = files[0].lastPathComponent + ": "
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            guard line.hasPrefix(prefix) else { return String(line) }
+            let rest = line.dropFirst(prefix.count)
+            return rest.prefix(1).uppercased() + rest.dropFirst()
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Alert title after a job, the same in the window and after a right-click
     static func outcomeTitle(_ action: String, isError: Bool, someDone: Bool) -> String {
         if someDone {
@@ -264,9 +280,30 @@ final class Converter {
     func freeURL(_ dir: URL, _ name: String, _ ext: String) -> URL {
         var n = 1
         while true {
-            let candidate = dir.appendingPathComponent(n == 1 ? name : "\(name) \(n)").appendingPathExtension(ext)
+            let numbered = n == 1 ? "" : " \(n)"
+            let candidate = dir.appendingPathComponent(Self.fit(name, room: numbered + (ext.isEmpty ? "" : "." + ext)) + numbered).appendingPathExtension(ext)
             if !fm.fileExists(atPath: candidate.path) { return candidate }
             n += 1
+        }
+    }
+
+    /// File names may be 255 bytes long (decomposed, as macOS stores umlauts): a very long name is shortened
+    /// before its " (compressed)" part, so the result can be saved instead of failing after all the work
+    static func fit(_ name: String, room: String) -> String {
+        let bytes = { (s: String) in s.decomposedStringWithCanonicalMapping.utf8.count }
+        guard bytes(name + room) > 255 else { return name }
+        var stem = name, tail = ""
+        if let r = name.range(of: " (", options: .backwards), name.hasSuffix(")") { stem = String(name[..<r.lowerBound]); tail = String(name[r.lowerBound...]) }
+        while !stem.isEmpty, bytes(stem + "…" + tail + room) > 255 { stem.removeLast() }
+        return stem.isEmpty ? String(name.prefix(80)) : stem + "…" + tail
+    }
+
+    /// Hidden work folders a crash or forced quit left behind in this folder (older than a day, so never one in use)
+    func sweepStale(_ dir: URL) {
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: []) else { return }
+        let old = Date().addingTimeInterval(-86_400)
+        for u in items where u.lastPathComponent.hasPrefix(".umwandeln-") {
+            if let made = try? u.resourceValues(forKeys: [.creationDateKey]).creationDate, made < old { try? fm.removeItem(at: u) }
         }
     }
 
@@ -281,6 +318,7 @@ final class Converter {
     func produce(_ dir: URL, _ name: String, _ ext: String, _ body: (URL) throws -> Void) throws {
         let dir = madeFolders.contains(dir.standardizedFileURL) ? dir : (outputDir ?? dir)
         // own hidden folder, so leftovers from helper tools are reliably removed too
+        sweepStale(dir)
         let work = dir.appendingPathComponent(".umwandeln-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: work, withIntermediateDirectories: false)
         lock.lock(); workFolders.insert(work); lock.unlock()
@@ -306,9 +344,18 @@ final class Converter {
         if size(out) >= Int(Double(size(src)) * 0.95) { throw Note(note) }
     }
 
+    /// Text files from anywhere: UTF-8, else what Foundation recognizes (BOMs, UTF-16), else Windows Latin-1 as most older files are
+    static func text(_ data: Data) -> String {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        var converted: NSString?
+        let found = NSString.stringEncoding(for: data, encodingOptions: [.suggestedEncodingsKey: [String.Encoding.windowsCP1252.rawValue, String.Encoding.isoLatin1.rawValue].map { NSNumber(value: $0) }],
+                                            convertedString: &converted, usedLossyConversion: nil)
+        if found != 0, let converted { return converted as String }
+        return String(data: data, encoding: .windowsCP1252) ?? String(decoding: data, as: UTF8.self)
+    }
+
     func size(_ url: URL) -> Int { (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
 
-    /// Remove our own, still empty result folder again after cancelling
     /// Removes a folder Isomer made if nothing ended up in it (with subfolders: empty ones inside it first)
     func dropIfEmpty(_ dir: URL, subfolders: Bool = false) {
         if subfolders {
@@ -350,7 +397,8 @@ final class Converter {
 
     /// Runs a program; stdout lines go to onLine, error text goes to the log and into a readable message.
     @discardableResult
-    func run(_ tool: String, _ args: [String], okCodes: Set<Int32> = [0], in cwd: URL? = nil, onLine: ((String) -> Void)? = nil) throws -> Int32 {
+    func run(_ tool: String, _ args: [String], okCodes: Set<Int32> = [0], in cwd: URL? = nil, onLine: ((String) -> Void)? = nil,
+             onErrLine: ((String) -> Void)? = nil) throws -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: try Converter.tool(tool))
         p.arguments = args
@@ -373,10 +421,26 @@ final class Converter {
         p.standardError = err
         p.standardInput = FileHandle.nullDevice
         var errData = Data()
+        var errLine = Data()
         let errQueue = DispatchQueue(label: "err")
         err.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
-            errQueue.sync { errData.append(d) }
+            // end of the stream: otherwise the handler keeps being called with nothing, using CPU until the tool exits
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            errQueue.sync {
+                // tools that report progress on stderr (tar -v, ditto -V): line by line; only the end is kept for errors
+                if let onErrLine {
+                    errLine.append(d)
+                    while let nl = errLine.firstIndex(of: 10) {
+                        onErrLine(String(decoding: errLine[errLine.startIndex..<nl], as: UTF8.self))
+                        errLine.removeSubrange(errLine.startIndex...nl)
+                    }
+                    errData.append(d)
+                    if errData.count > 64_000 { errData = errData.suffix(16_000) }
+                } else {
+                    errData.append(d)
+                }
+            }
         }
         try p.run()
         lock.lock(); process = p; let stop = cancelled; lock.unlock()
@@ -616,7 +680,7 @@ final class Converter {
                 } else if op == "webp" {
                     let img = try oriented(s)
                     try writeWebP(img, to: out, quality: nil, lossless: ["png", "gif", "bmp", "tiff"].contains(ext))
-                } else if try op == "avif" || op == "jpg" && hasAlpha(oriented(s, maxPixel: 64)) {
+                } else if try op == "avif" || op == "jpg" && !["jpg", "jpeg", "bmp"].contains(ext) && hasAlpha(oriented(s, maxPixel: 64)) {
                     // AVIF: Image I/O drops the rotation of the source, so the pixels are turned instead
                     try write(try oriented(s), to: out, ext: op, quality: nil, props: carriedProperties(s))
                 } else {
@@ -648,7 +712,8 @@ final class Converter {
             let name = baseName(file, L("komprimiert", "compressed"))
             let tooSmall = Note(alreadySmall(file))
             if ext == "gif" { throw Note(L("GIFs lassen sich nicht weiter verkleinern. Tipp: in MP4 umwandeln, das ist viel kleiner.", "GIFs can’t be made smaller. Tip: convert to MP4, it’s much smaller.")) }
-            let alpha = try hasAlpha(oriented(s, maxPixel: 64))
+            // JPEG and BMP can't be transparent: no need to decode the whole picture to find out
+            let alpha = try ["jpg", "jpeg", "bmp"].contains(ext) ? false : hasAlpha(oriented(s, maxPixel: 64))
             // Transparency is only preserved as PNG (JPEG would get black areas)
             if ext == "png" || (alpha && !["heic", "avif", "webp"].contains(ext)) {
                 let input = ext == "png" ? file : nil
@@ -1009,7 +1074,7 @@ final class Converter {
         case "pick":
             let doc = try openPDF(file)
             guard let input = given ?? askPages(file, doc.pageCount) else { return }
-            let indices = try parsePages(input, count: doc.pageCount)
+            let indices = try Self.parsePages(input, count: doc.pageCount)
             let label = input.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: ",", with: ", ")
                 .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
             try produce(dir, baseName(file, (indices.count == 1 ? L("Seite ", "Page ") : L("Seiten ", "Pages ")) + label), "pdf") { out in
@@ -1029,6 +1094,11 @@ final class Converter {
             try produce(dir, baseName(file, L("geschützt", "protected")), "pdf") { out in
                 guard doc.write(to: out, withOptions: [.userPasswordOption: password!, .ownerPasswordOption: password!]) else {
                     throw Fail(Self.cantConvert)
+                }
+                // PDFKit reports success even when it left the protection out (e.g. for some characters): checked,
+                // so an unprotected copy never passes as protected (and the original never goes to the Trash for it)
+                guard let check = PDFDocument(url: out), check.isEncrypted, check.isLocked, check.unlock(withPassword: password!) else {
+                    throw Fail(L("Die PDF ließ sich mit diesem Passwort nicht schützen.", "The PDF couldn’t be protected with this password."))
                 }
             }
 
@@ -1076,7 +1146,7 @@ final class Converter {
                     "-dDownsampleMonoImages=true", "-dMonoImageResolution=300",
                     "-sOutputFile=" + out.path.replacingOccurrences(of: "%", with: "%%"), file.path,   // gs reads % in the output name as a page-number format
                 ])
-                try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("\(file.lastPathComponent) ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "\(file.lastPathComponent) is already well compressed. “Make much smaller” may still help."))
+                try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("\(file.lastPathComponent) ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "\(file.lastPathComponent) is already well compressed. “Make Much Smaller” may still help."))
             }
 
         default:
@@ -1125,7 +1195,7 @@ final class Converter {
     }
 
     /// "1-3, 5, 8-" → zero-based page indices in order
-    func parsePages(_ text: String, count: Int) throws -> [Int] {
+    static func parsePages(_ text: String, count: Int) throws -> [Int] {
         var result: [Int] = []
         // treat "1 - 3" and "1–3" like "1-3"
         let cleaned = text.replacingOccurrences(of: "\\s*[-–—]\\s*", with: "-", options: .regularExpression)
@@ -1140,6 +1210,7 @@ final class Converter {
                 guard let a, let b, a >= 1, b <= count, a <= b else { throw Fail(L("Seite „\(part)“ gibt es nicht, das PDF hat \(count == 1 ? "nur eine Seite" : "\(count) Seiten").", "There is no page “\(part)”, the PDF has \(count == 1 ? "only one page" : "\(count) pages").")) }
                 result += (a...b).map { $0 - 1 }
             } else {
+                guard Int(part) != nil else { throw Fail(L("„\(part)“ ist keine Seitenangabe. Beispiel: 1-3, 5, 8-", "“\(part)” isn’t a page range. Example: 1-3, 5, 8-")) }
                 guard let n = Int(part), n >= 1, n <= count else { throw Fail(L("Seite „\(part)“ gibt es nicht, das PDF hat \(count == 1 ? "nur eine Seite" : "\(count) Seiten").", "There is no page “\(part)”, the PDF has \(count == 1 ? "only one page" : "\(count) pages").")) }
                 result.append(n - 1)
             }
@@ -1202,25 +1273,34 @@ final class Converter {
     }
 
     /// `retry`: other arguments to try if the first ones fail, e.g. re-encoding when copying a damaged file doesn't work
-    func ffmpeg(_ input: URL, _ args: [String], out: URL, duration: Double, retry: [String]? = nil) throws {
+    func ffmpeg(_ input: URL, _ args: [String], out: URL, duration: Double, retry: [String]? = nil, hardwareDecode: Bool = true) throws {
         progress(duration > 0 ? 0 : nil)
-        // genpts: make up missing timestamps (old AVI files, damaged recordings) instead of failing
-        let full = ["-hide_banner", "-nostdin", "-y", "-fflags", "+genpts", "-i", input.path] + args
+        // genpts: make up missing timestamps (old AVI files, damaged recordings) instead of failing.
+        // Decoding on the Mac's media engine where it can (H.264, HEVC, ProRes): much less CPU and heat for the same result;
+        // ffmpeg decodes in software for everything else.
+        let full = ["-hide_banner", "-nostdin", "-y", "-fflags", "+genpts"] + (hardwareDecode ? ["-hwaccel", "videotoolbox"] : []) + ["-i", input.path] + args
             + ["-max_muxing_queue_size", "4096", "-progress", "pipe:1", "-nostats", "-loglevel", "error", out.path]
+        var reached = 0.0
         do {
-            try run("ffmpeg", full) { line in
+            try run("ffmpeg", full, onLine: { line in
                 if duration > 0, line.hasPrefix("out_time_us="), let us = Double(line.dropFirst(12)) {
+                    reached = max(reached, us / 1_000_000)
                     self.progress(min(1, us / 1_000_000 / duration))
                 }
-            }
+            })
         } catch {
-            guard let retry, !cancelled else { throw error }
+            guard !cancelled else { throw error }
             try? fm.removeItem(at: out)
-            return try ffmpeg(input, retry, out: out, duration: duration)
+            // the media engine refused the file (damaged or unusual): the same again, decoded in software
+            if hardwareDecode { return try ffmpeg(input, args, out: out, duration: duration, retry: retry, hardwareDecode: false) }
+            guard let retry = retry ?? software(args) else { throw error }
+            return try ffmpeg(input, retry, out: out, duration: duration, hardwareDecode: false)
         }
         // damaged files: ffmpeg keeps what it can read; say so if a good part is missing (not when cut on purpose)
         guard duration > 2, !args.contains("-t") else { return }
-        let got = Double(capture("ffprobe", ["-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", out.path])) ?? 0
+        // got to the end: nothing missing, no need to look
+        if reached >= duration * 0.95 { return }
+        let got = probe(out).duration
         // measured against the input streams that were written (a song shorter than its video isn't damage)
         let written = Set(lengths(out).keys)
         let wanted = lengths(input).filter { written.contains($0.key) }.values.max() ?? duration
@@ -1250,12 +1330,27 @@ final class Converter {
     }
 
     func h264(_ crf: Int) -> [String] {
-        ["-c:v", "libx264", "-crf", String(crf), "-preset", "medium", "-pix_fmt", "yuv420p"]
+        // "veryfast": measured about a third less CPU than "medium" at the same picture quality, the file even slightly smaller
+        ["-c:v", "libx264", "-crf", String(crf), "-preset", "veryfast", "-pix_fmt", "yuv420p"]
     }
 
-    func hevc(_ crf: Int, tenBit: Bool) -> [String] {
-        ["-c:v", "libx265", "-crf", String(crf), "-preset", "fast", "-tag:v", "hvc1",
-         "-pix_fmt", tenBit ? "yuv420p10le" : "yuv420p", "-x265-params", "log-level=error"]
+    func hevc(_ crf: Int, tenBit: Bool, hardware: Bool = true) -> [String] {
+        // 8-bit: the Mac's media engine. Measured on 1080p: about three times as fast as x265 "fast",
+        // within a few percent of its size and picture quality. x265 stays as the fallback (see `software`).
+        if hardware && !tenBit {
+            return ["-c:v", "hevc_videotoolbox", "-q:v", String(min(100, max(1, 55 + (26 - crf) * 3))), "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+        }
+        return ["-c:v", "libx265", "-crf", String(crf), "-preset", "fast", "-tag:v", "hvc1",
+                "-pix_fmt", tenBit ? "yuv420p10le" : "yuv420p", "-x265-params", "log-level=error"]
+    }
+
+    /// The same arguments with x265 in place of the media engine, for when it refuses a video (very large or odd sizes)
+    func software(_ args: [String]) -> [String]? {
+        guard let i = args.firstIndex(of: "hevc_videotoolbox"), i > 0, let q = args.firstIndex(of: "-q:v"), q == i + 1 else { return nil }
+        let crf = 26 - ((Int(args[q + 1]) ?? 55) - 55) / 3
+        var a = args
+        a.replaceSubrange((i - 1)...(i + 6), with: hevc(crf, tenBit: false, hardware: false))
+        return a
     }
 
     func video(_ op: String, _ file: URL) throws {
@@ -1266,7 +1361,7 @@ final class Converter {
         if p.v.isEmpty { return try soundOnly(op, file, p) }
         let ext = Kinds.norm(file)
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
-        let maps = ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
+        let maps = ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0"]
         let aacArgs = ["-c:a", "aac_at", "-b:a", "192k"] + fill
         let reencode = maps + (tenBit ? hevc(22, tenBit: true) : h264(20)) + aacArgs
 
@@ -1289,11 +1384,11 @@ final class Converter {
 
         case "mkv":
             // MKV holds almost any codec: just repack
-            let args = ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c", "copy"]
+            let args = ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-c", "copy"]
             try produce(dir, baseName(file), "mkv") { try ffmpeg(file, args, out: $0, duration: p.duration, retry: reencode) }
 
         case "webm":
-            let maps = ["-map", "0:v:0", "-map", "0:a:0?"]
+            let maps = ["-map", "0:v:0", "-map", "0:a?"]
             let vp9 = maps + ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4",
                               "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"] + fill
             if ["vp8", "vp9", "av1"].contains(p.v) && ["", "opus", "vorbis"].contains(p.a) {
@@ -1406,7 +1501,7 @@ final class Converter {
         if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.v.isEmpty { return try soundOnly(mute ? "mute" : small ? "compress" : container, file, p) }
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
-        var args = ["-map", "0:v:0"] + (mute ? [] : ["-map", "0:a:0?"]) + ["-map_metadata", "0"]
+        var args = ["-map", "0:v:0"] + (mute ? [] : ["-map", "0:a?"]) + ["-map_metadata", "0"]
         if !size.isEmpty { args += ["-vf", scaleFilter(size)] }
         if container == "webm" {
             args += ["-c:v", "libvpx-vp9", "-crf", small ? "38" : "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]
@@ -1535,26 +1630,85 @@ final class Converter {
 
     /// Names are relative to `base`
     func writeArchive(_ names: [String], from base: URL, fmt: String, to out: URL) throws {
-        progress(nil)
+        // what goes in, with sizes: for a real progress bar (as Finder shows when compressing) and to pick the compression
+        let items = names.map { base.appendingPathComponent($0) }
+        let all = Kinds.expand(items, limit: 200_000)
+        var sizes: [String: Int] = [:]
+        var total = 0, packed = 0
+        let packedKinds: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "gif", "webp", "avif", "mp4", "mov", "m4v", "mkv", "webm", "avi",
+                                        "mp3", "m4a", "aac", "opus", "ogg", "flac", "zip", "7z", "gz", "tgz", "xz", "bz2", "rar", "dmg",
+                                        "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub", "jar", "apk", "ipa"]
+        let basePath = base.standardizedFileURL.path + "/"
+        for f in all {
+            let n = FileHeader.size(of: f)
+            total += n
+            if packedKinds.contains(f.pathExtension.lowercased()) { packed += n }
+            let path = f.standardizedFileURL.path
+            sizes[path.hasPrefix(basePath) ? String(path.dropFirst(basePath.count)) : path] = n
+        }
+        // mostly photos, videos, music or archives: these don't get smaller, compressing them again only takes time
+        // (Finder compresses them anyway; the zip comes out the same size, many times faster)
+        let store = total > 0 && Double(packed) >= Double(total) * (fmt == "7z" ? 0.5 : 0.8)   // 7z's lzma is many times slower
+        // The tools only say when a file starts or is done: a single big video would stay at 0 % until the end.
+        // In between, the growing archive shows how far it got (compressed: measured against the files done so far).
+        var done = 0, writtenAtDone = 0, shown = 0.0, last = Date.distantPast
+        let counting = NSLock()
+        let written = { [fm] in (try? fm.attributesOfItem(atPath: out.path)[.size] as? Int) ?? 0 }
+        let show: (Double, Bool) -> Void = { [weak self] value, always in
+            guard let self, value > shown else { return }
+            shown = value
+            if always || Date().timeIntervalSince(last) > 0.1 { last = Date(); self.progress(min(1, value)) }
+        }
+        let report: (Int) -> Void = { bytes in
+            guard total > 0 else { return }
+            counting.lock(); defer { counting.unlock() }
+            done += bytes
+            writtenAtDone = written()
+            show(Double(done) / Double(total), false)
+        }
+        let watch = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        watch.schedule(deadline: .now() + 0.3, repeating: 0.3, leeway: .milliseconds(100))
+        watch.setEventHandler {
+            counting.lock(); defer { counting.unlock() }
+            guard total > 0 else { return }
+            let ratio = store || done == 0 || writtenAtDone == 0 ? 1 : max(0.02, Double(writtenAtDone) / Double(done))
+            let guess = Double(done) + Double(max(0, written() - writtenAtDone)) / ratio
+            show(min(guess, Double(total) * 0.99) / Double(total), true)
+        }
+        watch.resume()
+        defer { watch.cancel() }
+        progress(total > 0 ? 0 : nil)
         if fmt == "zip", names.count == 1 {
             // like Finder's "Compress": readable everywhere, keeps Mac file details separately
-            try run(Self.ditto, ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", base.appendingPathComponent(names[0]).path, out.path])
+            // ditto -V: "123 bytes for ./Folder/file" after each file
+            try run(Self.ditto, ["-V", "-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl"] + (store ? ["--zlibCompressionLevel", "0"] : [])
+                    + ["--keepParent", base.appendingPathComponent(names[0]).path, out.path], onErrLine: { line in
+                guard let r = line.range(of: " bytes for "), let n = Int(line[..<r.lowerBound]) else { return }
+                report(n)
+            })
             return
         }
-        var args = ["-c", "--no-mac-metadata", "--exclude", ".DS_Store", "-f", out.path]
+        var args = ["-c", "-v", "--no-mac-metadata", "--exclude", ".DS_Store", "-f", out.path]
         switch fmt {
-        case "zip": args += ["--format", "zip"]
-        case "7z": args += ["--format", "7zip", "--options", "7zip:compression=lzma2"]
+        case "zip": args += ["--format", "zip"] + (store ? ["--options", "zip:compression=store"] : [])
+        // photos and videos: stored (7z) or packed at the fastest level; lzma on a video took minutes for nothing
+        case "7z": args += ["--format", "7zip", "--options", store ? "7zip:compression=store" : "7zip:compression=lzma2"]
         case "tar": args += ["--format", "pax"]
-        case "txz": args += ["--format", "pax", "-J"]
-        case "tbz2": args += ["--format", "pax", "-j"]
-        default: args += ["--format", "pax", "-z"]   // tgz
+        case "txz": args += ["--format", "pax", "-J", "--options", store ? "xz:threads=0,xz:compression-level=0" : "xz:threads=0"]   // all cores
+        case "tbz2": args += ["--format", "pax", "-j"] + (store ? ["--options", "bzip2:compression-level=1"] : [])
+        default: args += ["--format", "pax", "-z"] + (store ? ["--options", "gzip:compression-level=1"] : [])   // tgz
         }
         // names come from a list file: thousands of them don't fit on a command line
         let list = fm.temporaryDirectory.appendingPathComponent("Isomer-\(UUID().uuidString).list")
         try Data(names.map { $0 + "\0" }.joined().utf8).write(to: list)
         defer { try? fm.removeItem(at: list) }
-        try run(Self.tar, args + ["-C", base.path, "--null", "-T", list.path])
+        // tar -v: "a name" as each one starts; the one before is then done
+        var previous: String?
+        try run(Self.tar, args + ["-C", base.path, "--null", "-T", list.path], onErrLine: { line in
+            guard line.hasPrefix("a ") else { return }
+            if let previous, let n = sizes[previous] { report(n) }
+            previous = String(line.dropFirst(2))
+        })
     }
 
     /// Unpacks into an empty folder
@@ -1684,11 +1838,13 @@ final class Converter {
         default: ""
         }
         guard !how.isEmpty else { throw Fail(Self.cantConvert) }
+        // started here hidden and without taking focus, so no window of it shows up; quit again afterwards
+        let startedHere = Self.launchHidden(id)
         let script = """
         on run argv
             set src to item 1 of argv
             set dst to item 2 of argv
-            set wasRunning to application id "\(id)" is running
+            set wasRunning to (item 3 of argv) is "1"
             set d to missing value
             set mine to false
             set f to (POSIX file src) as alias
@@ -1715,7 +1871,7 @@ final class Converter {
         progress(nil)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", script, file.path, out.path]
+        p.arguments = ["-e", script, file.path, out.path, startedHere ? "0" : "1"]
         let err = Pipe()
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice
@@ -1739,6 +1895,27 @@ final class Converter {
         }
     }
 
+    /// Starts Pages, Numbers or Keynote hidden, if it isn't running yet: no window, no focus taken from the user.
+    /// true when it was started here (and is to be quit afterwards). Runs off the main thread.
+    static func launchHidden(_ id: String) -> Bool {
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty { return false }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.hides = true
+        config.addsToRecentItems = false
+        config.promptsUserIfNeeded = false
+        let started = DispatchSemaphore(value: 0)
+        var app: NSRunningApplication?
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { a, _ in app = a; started.signal() }
+        guard started.wait(timeout: .now() + 20) == .success, let app else { return false }
+        // the script's first command would otherwise reach it before it can answer
+        let until = Date().addingTimeInterval(20)
+        while !app.isFinishedLaunching, Date() < until { Thread.sleep(forTimeInterval: 0.1) }
+        if !app.isHidden { app.hide() }
+        return true
+    }
+
     // MARK: Documents (Word, RTF, ODT, HTML, text)
 
     func readDocument(_ file: URL) throws -> NSAttributedString {
@@ -1753,7 +1930,7 @@ final class Converter {
         } }
         if ext == "md" || ext == "markdown" {
             let data = try Data(contentsOf: file)
-            return markdown(String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self))
+            return markdown(Self.text(data))
         }
         if let t = types[ext] {
             var opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: t]
@@ -1762,7 +1939,7 @@ final class Converter {
         }
         // Text and Markdown: as flowing text in a readable font
         let data = try Data(contentsOf: file)
-        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        let text = Self.text(data)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 2
         return NSAttributedString(string: text, attributes: [
@@ -1800,7 +1977,7 @@ final class Converter {
                            "Isomer can't read \(file.lastPathComponent) without Pages. With Pages (free on the App Store) it works.")
         let tool = try Converter.tool("pages2html")
         var html = ""
-        do { try run(tool, [file.path]) { html += $0 + "\n" } } catch is Fail where !cancelled { throw Fail(unreadable) }
+        do { try run(tool, [file.path], onLine: { html += $0 + "\n" }) } catch is Fail where !cancelled { throw Fail(unreadable) }
         // a document libetonyek doesn't understand comes out without any text
         let body = html.range(of: "<body").map { String(html[$0.upperBound...]) } ?? ""
         let text = body.replacingOccurrences(of: "<[^>]*>|&nbsp;", with: "", options: .regularExpression)

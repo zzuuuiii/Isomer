@@ -1,5 +1,7 @@
 import Cocoa
+import PDFKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 // Test without Finder: <App>/Contents/MacOS/Isomer --run <action> <files…>  (page selection via UMW_PAGES="1-3")
 
@@ -10,6 +12,10 @@ struct Job {
     var inWindow = false
     /// chosen folder ("Ask where to save"), nil = next to the original
     var outputDir: URL? = nil
+    /// Where the right-click window was: progress and messages appear in the same place
+    var frame: NSRect? = nil
+    /// Protecting PDFs: the password, when it was asked before the job started
+    var password: String? = nil
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
@@ -35,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var signals: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Self.canNotify { UNUserNotificationCenter.current().delegate = self }
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
@@ -60,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             enqueue(Job(action: args[i + 1], files: args[(i + 2)...].map { URL(fileURLWithPath: $0).absoluteURL }))
             return
         }
+        Updater.present = { [weak self] n in self?.presentUpdate(n) }
         Updater.idle = { [unowned self] in
             dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && IntentRunner.active == 0 && ![.options, .working].contains(appWindow?.page)
         }
@@ -111,6 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // the job's window is in the Dock: that one comes back, not a second window
+        if progressPanel.isMinimized { progressPanel.restore(); return false }
         if !cli { openWindow() }
         return true
     }
@@ -126,6 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Back to where the files came from, unless another Isomer window is still in use
     func giveBackFocus() {
         guard !cli, dialogs.isEmpty, appWindow?.window.isVisible != true, NSApp.isActive else { return }
+        // the job's window is in use (its progress, a question, a message): it keeps the focus
+        if progressPanel.isVisible && progressPanel.window.isKeyWindow { return }
         let target = cameFrom.flatMap { $0.isTerminated ? nil : $0 }
             ?? NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
         guard let target else { return }
@@ -170,14 +182,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let d = ConvertDialog(files: urls, done: { [weak self] action in
             guard let self else { return }
             let outputDir = made?.outputDir
+            let frame = made?.frame
+            // nothing else running: this window stays and becomes the job's progress, without a second window appearing
+            var kept = false
+            if action != nil, !self.cli, !self.busy, self.queue.isEmpty, !self.progressPanel.showsMessage, !self.progressPanel.asks,
+               let (window, page) = made?.handOver() {
+                self.progressPanel.adopt(window, page: page)
+                kept = true
+            }
             self.dialogs.removeAll { $0 === made }
-            // back to Finder right away, also on Cancel, Escape and ⌘U; progress appears in its own window if needed
-            self.giveBackFocus()
+            // The window stays as the job's window: it keeps the focus until it fades out (then Finder gets it back, see onGone).
+            // Otherwise (Cancel, Escape, ⌘U, or queued behind a running job) back to Finder right away.
+            // Not when the job is about to ask for a password: macOS wouldn't let Isomer take the keyboard back,
+            // the question would open behind Finder and hold up every job after it.
+            if kept {} else if let action, Self.willAsk(action, urls) {} else { self.giveBackFocus() }
             guard let action else {
                 if self.dialogs.isEmpty && self.pending == 0 && !self.busy && self.queue.isEmpty { self.finish() }
                 return
             }
-            self.enqueue(Job(action: action, files: urls, outputDir: outputDir))
+            self.enqueue(Job(action: action, files: urls, outputDir: outputDir, frame: frame, password: made?.newPassword))
         }) else {
             // nothing usable came (e.g. an empty selection): don't stay open invisibly
             if dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && appWindow == nil { finish() }
@@ -247,15 +270,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         services.submenu = NSMenu()
         NSApp.servicesMenu = services.submenu
         _ = submenu("Isomer", [
-            item(L("Über Isomer", "About Isomer"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
-            managedByLattice ? nil : mine(L("Nach Updates suchen", "Check for Updates"), #selector(checkForUpdates(_:))),
+            // version and update search on one page of the app window, instead of an About window of its own
+            mine(L("Über Isomer", "About Isomer"), #selector(showAbout(_:))),
             .separator(),
             mine(L("Fenster im Vordergrund halten", "Keep Window in Front"), #selector(toggleSetting(_:)), tag: 1),
             mine(L("Letzte Auswahl merken", "Remember Last Choice"), #selector(toggleSetting(_:)), tag: 2),
             mine(L("Speicherort jedes Mal fragen", "Ask Where to Save"), #selector(toggleSetting(_:)), tag: 3),
-            mine(L("Ergebnis im Finder zeigen", "Show Result in Finder"), #selector(toggleSetting(_:)), tag: 4),
             mine(L("Originale in den Papierkorb legen", "Move Originals to Trash"), #selector(toggleSetting(_:)), tag: 6),
             managedByLattice ? nil : mine(L("Updates automatisch installieren", "Install Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
+            mine(L("Kurzbefehl im Finder ändern …", "Change Finder Shortcut…"), #selector(openShortcutSettings(_:))),
             .separator(), services, .separator(),
             item(L("Isomer ausblenden", "Hide Isomer"), #selector(NSApplication.hide(_:)), "h"),
             item(L("Andere ausblenden", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -263,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .separator(),
             item(L("Isomer beenden", "Quit Isomer"), #selector(NSApplication.terminate(_:)), "q"),
         ])
-        let open = item(L("Öffnen", "Open"), #selector(openDocument(_:)), "o")
+        let open = item(L("Öffnen …", "Open…"), #selector(openDocument(_:)), "o")
         open.target = self
         _ = submenu(L("Ablage", "File"), [open, .separator(), item(L("Schließen", "Close"), #selector(NSWindow.performClose(_:)), "w")])
         _ = submenu(L("Bearbeiten", "Edit"), [
@@ -287,7 +310,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: Settings
 
-    @objc func checkForUpdates(_ sender: Any?) { Updater.check(manual: true) }
+    /// "About Isomer": the version in the app window, and right away whether there is a newer one
+    @objc func showAbout(_ sender: Any?) {
+        if managedByLattice { return presentUpdate(.managed) }
+        Updater.check(manual: true)
+    }
+
+    /// Update pages in the app window instead of alerts
+    private var noticeSerial = 0
+    func presentUpdate(_ notice: Updater.Notice) {
+        noticeSerial += 1
+        let serial = noticeSerial
+        let v = Updater.current
+        let back: () -> Void = { [weak self] in self?.appWindow?.closeNotice() }
+        let yours = L("Du hast Version \(v)", "You have version \(v)")
+        // the same page as "About Isomer": name and version on top, below it what the search found
+        let name = "Isomer \(v)"
+        let page: NoticePage
+        switch notice {
+        case .managed:
+            page = NoticePage(title: name, subtitle: L("Updates kommen über Lattice.", "Lattice installs the updates."),
+                              choices: [.init(title: "OK", isDefault: true, action: back)])
+        case .checking:
+            page = NoticePage(title: name, subtitle: L("Nach Updates suchen …", "Checking for updates…"), busy: true,
+                              choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])
+        case .downloading(let new):
+            page = NoticePage(title: name, subtitle: L("Version \(new) wird geladen …", "Downloading version \(new)…"), busy: true,
+                              choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])
+        case .upToDate:
+            page = NoticePage(title: name, subtitle: L("Das ist die neueste Version.", "This is the latest version."),
+                              choices: [.init(title: "OK", isDefault: true, action: back)])
+        case .failed(let title, let text):
+            page = NoticePage(title: name, subtitle: title + ". " + text, warning: true,
+                              choices: [.init(title: L("Erneut versuchen", "Try Again")) { Updater.check(manual: true) },
+                                        .init(title: "OK", isDefault: true, action: back)])
+        case .ready(let new):
+            page = NoticePage(title: L("Isomer \(new) ist bereit", "Isomer \(new) Is Ready"),
+                              subtitle: L("Du hast \(v). Die neue Version startet beim nächsten Öffnen.", "You have \(v). The new version starts next time."),
+                              choices: [.init(title: L("Später", "Later"), isCancel: true, action: back),
+                                        .init(title: L("Jetzt neu starten", "Restart Now"), isDefault: true) { Updater.restartNow() }])
+        case .manual(let new, let url, let skippable):
+            var choices: [NoticePage.Choice] = []
+            if skippable { choices.append(.init(title: L("Überspringen", "Skip"), onLeft: true) { Updater.skip(new); back() }) }
+            choices.append(.init(title: L("Später", "Later"), isCancel: true, action: back))
+            choices.append(.init(title: L("Auf GitHub laden", "Download on GitHub"), isDefault: true) {
+                if let url { NSWorkspace.shared.open(url) }
+                back()
+            })
+            page = NoticePage(title: L("Isomer \(new) ist da", "Isomer \(new) Is Available"), subtitle: yours,
+                              text: L("Isomer kann sich hier nicht selbst aktualisieren, weil es nicht im Ordner „Programme“ liegt oder dir der Ordner nicht gehört. Lade die neue Version und ersetze diese damit.",
+                                      "Isomer can’t update itself here because it isn’t in Applications or the folder isn’t yours. Download the new version and replace this one with it."),
+                              choices: choices)
+        }
+        openWindow()
+        if case .checking = notice {
+            // a quick answer replaces the search right away, without the search page flashing up first
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.noticeSerial == serial else { return }
+                self.appWindow?.showNotice(page)
+            }
+            return
+        }
+        appWindow?.showNotice(page)
+    }
+
+    /// The ⌘U shortcut belongs to the Services, which macOS lets you change only in System Settings → Keyboard → Keyboard Shortcuts
+    @objc func openShortcutSettings(_ sender: Any?) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") { NSWorkspace.shared.open(url) }
+    }
 
     @objc func toggleSetting(_ sender: NSMenuItem) {
         switch sender.tag {
@@ -295,9 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             Settings.keepInFront.toggle()
             appWindow?.window.level = Settings.windowLevel
             dialogs.forEach { $0.applyLevel() }
+            progressPanel.applyLevel()
         case 2: Settings.rememberChoice.toggle()
         case 3: Settings.askWhere.toggle()
-        case 4: Settings.revealAfter.toggle()
         case 5: Settings.checkUpdates.toggle()
         case 6: Settings.trashOriginals.toggle()
         default: break
@@ -309,18 +399,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case 1: Settings.keepInFront
         case 2: Settings.rememberChoice
         case 3: Settings.askWhere
-        case 4: Settings.revealAfter
         case 5: Settings.checkUpdates
         case 6: Settings.trashOriginals
         default: nil
         }
         if let on, item.action == #selector(toggleSetting(_:)) { item.state = on ? .on : .off }
+        // the window is converting: it can't take other files now
+        if item.action == #selector(openDocument(_:)) { return appWindow?.page != .working }
         return true
     }
 
     // MARK: Jobs
 
+    /// Password or pages will be asked while the job runs
+    static func willAsk(_ action: String, _ files: [URL]) -> Bool {
+        if ["pdf.unlock", "pdf.pick"].contains(action) { return true }   // pdf.lock: asked in the options window before
+        guard action.hasPrefix("pdf.") || action.hasPrefix("mix.") || action == "any.merge" else { return false }
+        return Kinds.expand(files, limit: 200).prefix(50).contains { Kinds.kind($0) == .pdf && PDFDocument(url: $0)?.isLocked == true }
+    }
+
+    /// The question waiting for an answer after a right-click; jobs after it wait too
+    private var waitingQuestion: PasswordWindow?
+
     func enqueue(_ job: Job) {
+        // a question is still open: it comes to the front, since everything after it waits for it
+        if let q = waitingQuestion { q.bringToFront() }
+        if progressPanel.asks { progressPanel.bringToFront() }
         gotJob = true
         quitTimer?.invalidate()
         queue.append(job)
@@ -339,17 +443,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let token = UUID()
         jobToken = token
         if !job.inWindow {
-            // Short jobs shouldn't flash: progress window only after 1.5 seconds
-            if progressPanel.isVisible { show(progress: nil) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
-                if busy, jobToken == token, !cli {
-                    progressPanel.show()
+            // Short jobs shouldn't flash: progress only after a moment. In the options window that started the job
+            // as quickly as in the app window; a window of its own only after 1.5 seconds.
+            let ownWindow = progressPanel.adoptedAt != nil
+            if progressPanel.isVisible && !ownWindow { show(progress: nil) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ownWindow ? 0.35 : 1.5)) { [self] in
+                // not next to an open password window: nothing moves while it waits
+                if busy, jobToken == token, !cli, waitingQuestion == nil {
+                    progressPanel.show(at: job.frame)
                     show(progress: lastProgress)
                 }
             }
         } else if progressPanel.isVisible {
             progressPanel.hide()
         }
+        let jobStart = Date()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             var message: (String, Bool)?   // text, is error
             do {
@@ -363,22 +471,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             let converted = converter.converted
             let cancelled = converter.cancelled
             DispatchQueue.main.async { [self] in
+                announce(job, outputs: outputs, message: message, cancelled: cancelled, took: Date().timeIntervalSince(started))
                 busy = false
                 current = nil
-                if Settings.revealAfter, !cli, !cancelled, message == nil {
-                    let made = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
-                    if !made.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(made) }
-                }
                 // only when everything worked; not for "Choose pages", which leaves pages out
                 if Settings.trashOriginals, !cli, !cancelled, message == nil, !job.action.hasPrefix("pdf.pick"), !converted.isEmpty {
-                    NSWorkspace.shared.recycle(converted.filter { !outputs.contains($0) })
+                    // not a file someone changed while it was being converted: the result wouldn't have those changes
+                    let unchanged = converted.filter { url in
+                        !outputs.contains(url) && ((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { $0 < jobStart } ?? false)
+                    }
+                    NSWorkspace.shared.recycle(unchanged)
                 }
+                // Finder shows the new files right away instead of a moment later
+                Set(outputs.map { $0.deletingLastPathComponent().path }).forEach { NSWorkspace.shared.noteFileSystemChanged($0) }
+                if !job.inWindow, !cancelled, message == nil, !outputs.isEmpty { progressPanel.markDone() }
                 if job.inWindow, let w = appWindow {
                     w.finished(job, outputs: outputs, message: message?.0, isError: message?.1 ?? false, cancelled: cancelled)
                 } else if let (text, isError) = message {
                     let someDone = outputs.contains { FileManager.default.fileExists(atPath: $0.path) }
-                    report(text, title: Converter.outcomeTitle(job.action, isError: isError, someDone: someDone), isError: isError)
-                    giveBackFocus()
+                    report(text, title: Converter.outcomeTitle(job.action, isError: isError, someDone: someDone), isError: isError, files: job.files, frame: job.frame)
                 }
                 next()
             }
@@ -393,7 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func finish() {
         progressPanel.hide { [self] in
-            if cli { exit(0) }
+            if cli { exit(cliFailed ? 1 : 0) }
             Updater.offerWaiting()
             quitTimer?.invalidate()
             quitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
@@ -413,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let p = ProgressPanel()
         p.onCancel = { [weak self] in self?.cancelAll() }
         p.stillNeeded = { [weak self] in (self?.busy ?? false) && self?.current?.inWindow == false }
+        p.onGone = { [weak self] in self?.giveBackFocus() }
         return p
     }()
 
@@ -422,137 +534,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if job.inWindow {
             appWindow?.progress(progress, started: started)
         } else if progressPanel.isVisible {
-            progressPanel.update(files: job.files, title: title(job), progress: progress, started: started)
+            progressPanel.update(files: job.files, progress: progress, started: started)
         }
     }
 
     /// Bold line in the app window while converting: file name, or "3 Files"
     func windowTitle(_ job: Job) -> String {
-        job.files.count == 1 ? job.files[0].lastPathComponent : L("\(job.files.count) Dateien", "\(job.files.count) Files")
-    }
-
-    /// „„Film.mov“ wird umgewandelt.“ / “Converting “Film.mov”…”
-    func title(_ job: Job) -> String {
-        let a = job.action
-        enum Kind { case merge, split, shrink, convert, pack, unpack, protect, unlock }
-        var kind = Kind.convert
-        if a == "any.merge" || a == "mix.mergepdf" { kind = .merge }
-        else if a.hasPrefix("arc.pack:") { kind = .pack }
-        else if a == "arc.unpack" { kind = .unpack }
-        else if ["pdf.split", "pdf.halves"].contains(a) || a.hasPrefix("pdf.pick") { kind = .split }
-        else if a.hasPrefix("pdf.compress") || a.hasSuffix(".compress") { kind = .shrink }
-        else if a == "pdf.lock" { kind = .protect }
-        else if a == "pdf.unlock" { kind = .unlock }
-        else if a.contains("custom:") {
-            let fmt = a.range(of: "fmt=[a-z0-9]+", options: .regularExpression).map { String(a[$0].dropFirst(4)) } ?? "same"
-            let changesFormat = fmt != "same" && job.files.contains { Kinds.norm($0) != fmt }
-            let shrinks = a.contains("small=1") || a.range(of: "size=[^;]", options: .regularExpression) != nil
-            if !changesFormat && shrinks { kind = .shrink }
-        }
-        let one = job.files.count == 1
-        let name = job.files[0].lastPathComponent
-        if german {
-            let verb = switch kind { case .merge: "zusammengefügt"; case .split: "aufgeteilt"; case .shrink: "verkleinert"; case .convert: "umgewandelt"; case .pack: "gepackt"; case .unpack: "entpackt"; case .protect: "geschützt"; case .unlock: "entsperrt" }
-            return one ? "„\(name)“ wird \(verb)." : "\(job.files.count) Dateien werden \(verb)."
-        }
-        let verb = switch kind { case .merge: "Merging"; case .split: "Splitting"; case .shrink: "Compressing"; case .convert: "Converting"; case .pack: "Archiving"; case .unpack: "Unpacking"; case .protect: "Protecting"; case .unlock: "Unlocking" }
-        return one ? "\(verb) “\(name)”…" : "\(verb) \(job.files.count) files…"
+        fileTitle(job.files)
     }
 
     @objc func cancelAll() {
         queue.removeAll { !$0.inWindow }
+        // a question still open would keep the job waiting
+        if current?.inWindow == false { waitingQuestion?.cancel(); progressPanel.cancelQuestion() }
         if current?.inWindow == false { converter.cancel() }
     }
 
-    // MARK: Dialogs
+    // MARK: Messages and questions
 
-    func report(_ text: String, title: String, isError: Bool) {
-        if cli { print((isError ? "FEHLER: " : "HINWEIS: ") + text); return }
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert.leftAligned()
-        a.alertStyle = isError ? .warning : .informational
-        a.messageText = title
-        a.informativeText = text
-        closable(a)
+    /// After a right-click: the progress window turns into the message (no alert); it stays until "OK"
+    /// --run: something failed, the exit code says so (for scripts)
+    private var cliFailed = false
+
+    /// Messages after a right-click that wait for the one showing to be closed
+    private var laterReports: [(text: String, title: String, isError: Bool, files: [URL], frame: NSRect?)] = []
+
+    func report(_ text: String, title: String, isError: Bool, files: [URL], frame: NSRect? = nil) {
+        if cli { print((isError ? "FEHLER: " : "HINWEIS: ") + text); if isError { cliFailed = true }; return }
+        // one at a time: a second failure doesn't replace the first unread
+        if progressPanel.showsMessage { laterReports.append((text, title, isError, files, frame)); return }
+        let text = Converter.withoutName(text, files: files)
+        // the app window busy with its own job can't take these files now
+        let canOpen = appWindow?.page != .working
+        progressPanel.showMessage(files: files, title: title, detail: text, warning: isError, at: frame, openInApp: canOpen ? { [weak self] in
+            guard let self else { return }
+            self.openWindow()
+            self.appWindow?.open(files, message: (title, text, isError))
+        } : nil, done: { [weak self] in
+            guard let self else { return }
+            if !self.laterReports.isEmpty {
+                let r = self.laterReports.removeFirst()
+                self.report(r.text, title: r.title, isError: r.isError, files: r.files, frame: r.frame)
+                return
+            }
+            // another right-click job is running: its progress again
+            if self.busy, self.current?.inWindow == false {
+                self.progressPanel.show(at: self.current?.frame)
+                self.show(progress: self.lastProgress)
+                return
+            }
+            // the window fades out now; Finder gets the focus back once it's gone (onGone)
+            if self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty { self.finish() }
+        })
     }
 
+    /// Pages to keep, when the action didn't say (Shortcuts): asked like the password
     func askPages(_ file: URL, _ count: Int) -> String? {
         if cli { return ProcessInfo.processInfo.environment["UMW_PAGES"] }
-        var answer: String?
-        DispatchQueue.main.sync {
-            NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert.leftAligned()
-            a.messageText = L("Welche Seiten?", "Which pages?")
-            a.informativeText = L("\(file.lastPathComponent) hat \(count) Seiten. Zum Beispiel: 1-3, 5, 8-", "\(file.lastPathComponent) has \(count) pages. For example: 1-3, 5, 8-")
-            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-            field.placeholderString = "1-3, 5"
-            a.accessoryView = field
-            a.addButton(withTitle: L("Speichern", "Save"))
-            a.addButton(withTitle: L("Abbrechen", "Cancel"))
-            a.window.initialFirstResponder = field
-            if closable(a, cancel: .alertSecondButtonReturn) == .alertFirstButtonReturn {
-                let t = field.stringValue.trimmingCharacters(in: .whitespaces)
-                if !t.isEmpty { answer = t }
-            }
-        }
-        // asked in the middle of a right-click job: Finder again once answered
-        DispatchQueue.main.sync { if current?.inWindow != true { giveBackFocus() } }
-        return answer
+        return ask(file, .pages(count))
     }
 
-    /// Shows the alert; Escape and ⌘U close it like the window it came from (`cancel`: the answer they give)
-    @discardableResult
-    func closable(_ a: NSAlert, cancel: NSApplication.ModalResponse = .alertFirstButtonReturn) -> NSApplication.ModalResponse {
-        if a.buttons.isEmpty { a.addButton(withTitle: "OK") }
-        if a.buttons.count > 1 { a.buttons[1].keyEquivalent = "\u{1b}" }
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let escape = e.keyCode == 53 && mods.isEmpty
-            let commandU = mods == .command && e.charactersIgnoringModifiers?.lowercased() == "u"
-            guard escape || commandU, NSApp.modalWindow == a.window else { return e }
-            NSApp.stopModal(withCode: cancel)
-            return nil
-        }
-        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
-        return a.runModal()
-    }
-
-    /// Password of a protected PDF, or a new one (typed twice) to protect it with
+    /// Password of a protected PDF, or a new one (typed twice) to protect it with.
     func askPassword(_ file: URL, new: Bool) -> String? {
         if cli { return ProcessInfo.processInfo.environment["UMW_PASSWORD"] }
+        if new, let given = DispatchQueue.main.sync(execute: { current?.password }) { return given }
+        return ask(file, new ? .protect : .unlock)
+    }
+
+    /// Asked in the app window when the job came from there, otherwise in a window of the same kind; never in an alert.
+    /// Called on the converting thread, which waits for the answer.
+    private func ask(_ file: URL, _ what: PasswordPage.Ask) -> String? {
+        guard !Thread.isMainThread else { return nil }
+        let answered = DispatchSemaphore(value: 0)
         var answer: String?
-        DispatchQueue.main.sync {
-            NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert.leftAligned()
-            a.messageText = new ? L("Passwort für die PDF", "Password for the PDF") : L("„\(file.lastPathComponent)“ ist geschützt", "“\(file.lastPathComponent)” is protected")
-            a.informativeText = new ? L("Ohne dieses Passwort lässt sich die PDF nicht mehr öffnen.", "The PDF can’t be opened without this password.")
-                                    : L("Gib das Passwort ein, mit dem sich die PDF öffnen lässt.", "Enter the password that opens the PDF.")
-            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-            field.placeholderString = L("Passwort", "Password")
-            let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-            again.placeholderString = L("Wiederholen", "Verify")
-            if new {
-                let stack = NSStackView(views: [field, again])
-                stack.orientation = .vertical
-                stack.spacing = 8
-                stack.frame = NSRect(x: 0, y: 0, width: 240, height: 56)
-                field.nextKeyView = again
-                a.accessoryView = stack
-            } else {
-                a.accessoryView = field
+        var shown: PasswordWindow?
+        DispatchQueue.main.async { [self] in
+            let done: (String?) -> Void = { [weak self] a in
+                answer = a
+                shown = nil
+                self?.waitingQuestion = nil
+                answered.signal()
             }
-            let save = a.addButton(withTitle: new ? L("Schützen", "Protect") : L("Öffnen", "Open"))
-            a.addButton(withTitle: L("Abbrechen", "Cancel"))
-            a.window.initialFirstResponder = field
-            // only with a password, and both fields the same
-            let check = { save.isEnabled = !field.stringValue.isEmpty && (!new || field.stringValue == again.stringValue) }
-            check()
-            let watch = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: nil, queue: nil) { _ in check() }
-            defer { NotificationCenter.default.removeObserver(watch) }
-            if closable(a, cancel: .alertSecondButtonReturn) == .alertFirstButtonReturn, !field.stringValue.isEmpty { answer = field.stringValue }
+            if current?.inWindow == true, let w = appWindow {
+                w.ask(file, what, then: done)
+            } else if progressPanel.ask(file, what, done: done) {
+                // in the job's own window, where its options were
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                shown = PasswordWindow(file: file, ask: what, done: done)
+                waitingQuestion = shown
+                shown?.show()
+            }
         }
+        answered.wait()
         // asked in the middle of a right-click job: Finder again once answered
-        DispatchQueue.main.sync { if current?.inWindow != true { giveBackFocus() } }
+        // (not while the job's window carries on with its progress: it keeps the focus until it fades out)
+        DispatchQueue.main.sync { if current?.inWindow != true, !progressPanel.isVisible { giveBackFocus() } }
         return answer
     }
 }
@@ -580,12 +657,48 @@ enum Shortcut {
     }
 }
 
-extension NSAlert {
-    /// macOS centers short alerts and left-aligns longer ones; an empty accessory view keeps every alert left-aligned,
-    /// so all of Isomer's messages look the same
-    static func leftAligned() -> NSAlert {
-        let a = NSAlert()
-        a.accessoryView = NSView(frame: .zero)
-        return a
+// MARK: - Done notice
+
+/// After a longer job, a notification like other Mac apps send when background work is done (Final Cut, Compressor):
+/// with the sound set for Isomer in System Settings → Notifications, where it can be switched off like for any app.
+/// Short jobs stay quiet; their result is right there.
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// Only inside the app bundle (the command line and tests have none)
+    static var canNotify: Bool { Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app" }
+
+    func announce(_ job: Job, outputs: [URL], message: (String, Bool)?, cancelled: Bool, took: TimeInterval) {
+        guard !cli, Self.canNotify, !cancelled, took >= 5 else { return }
+        let made = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let n = UNMutableNotificationContent()
+        if let (text, isError) = message {
+            n.title = Converter.outcomeTitle(job.action, isError: isError, someDone: !made.isEmpty)
+            n.body = text
+        } else if !made.isEmpty {
+            n.title = L("Fertig", "Done")
+            n.body = fileTitle(made)
+        } else { return }
+        n.sound = .default
+        n.userInfo = ["files": made.map(\.path)]
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+            guard ok else { return }
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: n, trigger: nil))
+        }
+    }
+
+    /// Isomer in front with the result in view: only the sound, the window already shows it
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        await MainActor.run {
+            let inView = NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.isKeyWindow }
+            return inView ? [.sound] : [.banner, .list, .sound]
+        }
+    }
+
+    /// Clicked: the new files in Finder, as Safari does with a finished download
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let paths = response.notification.request.content.userInfo["files"] as? [String] ?? []
+        let urls = paths.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !urls.isEmpty else { return }
+        await MainActor.run { NSWorkspace.shared.activateFileViewerSelecting(urls) }
     }
 }

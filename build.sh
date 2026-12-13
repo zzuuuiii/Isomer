@@ -13,7 +13,7 @@ case "${B:A}" in /|"$HOME"|"$HOME/Library"|"${0:A:h}"|"${PWD:A}") echo "BUILD_DI
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
-         App/Progress.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
+         App/Progress.swift App/Password.swift App/Messages.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
 # The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
 # (what Xcode does on its own). Whole-module, so there is a single constant-values file.
 echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery"]' > "$B/protocols.json"

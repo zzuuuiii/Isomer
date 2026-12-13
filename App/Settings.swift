@@ -11,7 +11,6 @@ enum Settings {
     static var keepInFront: Bool { get { flag("vordergrund", true) } set { d.set(newValue, forKey: "vordergrund") } }
     static var rememberChoice: Bool { get { flag("merken", true) } set { d.set(newValue, forKey: "merken") } }
     static var askWhere: Bool { get { flag("speicherortFragen", false) } set { d.set(newValue, forKey: "speicherortFragen") } }
-    static var revealAfter: Bool { get { flag("imFinderZeigen", false) } set { d.set(newValue, forKey: "imFinderZeigen") } }
     static var trashOriginals: Bool { get { flag("originalPapierkorb", false) } set { d.set(newValue, forKey: "originalPapierkorb") } }
     static var checkUpdates: Bool { get { flag("updatesPruefen", true) } set { d.set(newValue, forKey: "updatesPruefen") } }
 
@@ -111,8 +110,12 @@ enum Updater {
         check(manual: false)
     }
 
+    /// What to show in the app window; set by the app
+    enum Notice { case managed, checking, downloading(String), upToDate, failed(String, String), ready(String), manual(String, URL?, skippable: Bool) }
+    static var present: (Notice) -> Void = { _ in }
+
     static func check(manual: Bool) {
-        if manual { answer = true }
+        if manual { answer = true; present(.checking) }
         guard !running else { return }
         running = true
         var req = URLRequest(url: isBeta ? all : latest, timeoutInterval: 15)
@@ -136,26 +139,27 @@ enum Updater {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                 guard ok, let version else {
                     finish()
-                    if manual { tell(L("Keine Verbindung zu GitHub", "Couldn’t reach GitHub"), L("Versuch es später noch einmal.", "Try again later.")) }
+                    if manual { present(.failed(L("Keine Verbindung zu GitHub", "Couldn’t reach GitHub"), L("Prüfe die Internetverbindung und versuche es noch einmal.", "Check the internet connection and try again."))) }
                     return
                 }
                 guard newer(version, than: current) else {
                     finish()
-                    if manual { tell(L("Isomer ist aktuell", "Isomer is up to date"), L("Version \(current) ist die neueste.", "Version \(current) is the latest.")) }
+                    if manual { present(.upToDate) }
                     return
                 }
                 if ready == version {
                     finish()
-                    if manual { offerRestart(version) }
+                    if manual { present(.ready(version)) }
                     return
                 }
                 guard canReplaceItself, let dmg else {
                     finish()
                     // a version skipped once is only offered again when asked for
                     if !manual, UserDefaults.standard.string(forKey: skipped) == version { return }
-                    if manual || idle() { offer(version, page, manual: manual) } else { waiting = (version, page) }
+                    if manual || idle() { present(.manual(version, page, skippable: !manual)) } else { waiting = (version, page) }
                     return
                 }
+                if manual { present(.downloading(version)) }
                 download(dmg, version: version, digest: digest) { error in
                     // also after a failed download, so it isn't fetched again on every window open (next try tomorrow)
                     UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
@@ -163,7 +167,7 @@ enum Updater {
                     let asked = manual || answer
                     finish()
                     guard asked else { return }
-                    if let error { tell(L("Update nicht geladen", "Couldn’t download the update"), error) } else { offerRestart(version) }
+                    if let error { present(.failed(L("Update nicht geladen", "Couldn’t download the update"), error)) } else { present(.ready(version)) }
                 }
             }
         }.resume()
@@ -258,7 +262,7 @@ enum Updater {
     static func offerWaiting() {
         guard let w = waiting, idle() else { return }
         waiting = nil
-        offer(w.version, w.url, manual: false)
+        present(.manual(w.version, w.url, skippable: true))
     }
 
     private static func tagVersion(_ release: [String: Any]) -> String {
@@ -288,42 +292,15 @@ enum Updater {
 
     static var relaunchAfterQuit = false
 
-    private static func tell(_ title: String, _ text: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert.leftAligned()
-        a.messageText = title
-        a.informativeText = text
-        a.runModal()
+    /// "Cancel" while searching: the answer isn't shown anymore
+    static func dismiss() { answer = false }
+
+    /// "Restart Now" on the ready page
+    static func restartNow() {
+        relaunchAfterQuit = true
+        NSApp.terminate(nil)
     }
 
-    /// Asked for by hand: the new version is ready, restart now or let it start next time
-    private static func offerRestart(_ version: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert.leftAligned()
-        a.messageText = L("Isomer \(version) ist bereit", "Isomer \(version) is ready")
-        a.informativeText = L("Die neue Version ersetzt diese beim Beenden.", "The new version replaces this one when Isomer quits.")
-        a.addButton(withTitle: L("Jetzt neu starten", "Restart Now"))
-        a.addButton(withTitle: L("Später", "Later"))
-        if a.runModal() == .alertFirstButtonReturn {
-            relaunchAfterQuit = true
-            NSApp.terminate(nil)
-        }
-    }
-
-    /// Only where Isomer can't replace itself: the release page in the browser
-    private static func offer(_ version: String, _ url: URL?, manual: Bool) {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert.leftAligned()
-        a.messageText = L("Isomer \(version) ist da", "Isomer \(version) is available")
-        a.informativeText = L("Du hast Version \(current). Isomer kann sich hier nicht selbst ersetzen, weil es nicht im Ordner „Programme“ liegt oder dir der Ordner nicht gehört.",
-                              "You have version \(current). Isomer can’t replace itself here because it isn’t in Applications or the folder isn’t yours.")
-        a.addButton(withTitle: L("Auf GitHub laden", "Download on GitHub"))
-        a.addButton(withTitle: L("Später", "Later"))
-        if !manual { a.addButton(withTitle: L("Diese Version überspringen", "Skip This Version")) }
-        switch a.runModal() {
-        case .alertFirstButtonReturn: if let url { NSWorkspace.shared.open(url) }
-        case .alertThirdButtonReturn: UserDefaults.standard.set(version, forKey: skipped)
-        default: break
-        }
-    }
+    /// "Skip This Version" on the page offering a download
+    static func skip(_ version: String) { UserDefaults.standard.set(version, forKey: skipped) }
 }

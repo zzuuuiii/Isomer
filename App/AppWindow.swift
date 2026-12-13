@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
-    enum Page { case empty, options, working, done }
+    enum Page { case empty, options, working, done, notice }
 
     static let width: CGFloat = 400
     /// Height of the window before its first page is laid out
@@ -32,6 +32,10 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     }()
     private var token = UUID()
     private var lastProgress: (Double?, Date)?
+    /// Files and title of the running job, for the progress page after a password was asked
+    private var running: (files: [URL], title: String)?
+    /// Answers the password page when the window closes while it is shown
+    private var pendingAnswer: ((String?) -> Void)?
 
     var onConvert: (Job) -> Void = { _ in }
     var onStop: () -> Void = {}
@@ -65,13 +69,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     func show() {
         if !window.isVisible {
-            // centered like the "Convert" window, slightly above the middle
-            let mouse = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-            if let v = screen?.visibleFrame {
-                let f = window.frame
-                window.setFrameOrigin(NSPoint(x: v.midX - f.width / 2, y: v.minY + v.height * 0.62 - f.height / 2))
-            }
+            window.placeOnMouseScreen()
         }
         front()
     }
@@ -94,9 +92,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         ])
     }
 
-    /// Swaps the page: old one fades out, new one fades in, the window grows or shrinks with its top edge in place
-    /// Pages start below the window buttons
-    /// Lower edge of the window buttons; the pages bring their own margin
+    /// Pages start below the window buttons. Lower edge of the window buttons; the pages bring their own margin
     static let topInset: CGFloat = 33
     private var topInset: CGFloat { Self.topInset }
 
@@ -144,7 +140,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     /// Options got taller or shorter (page field for "Choose pages")
     private func refit() {
-        guard let view = current, page == .options else { return }
+        guard let view = current, page != .empty else { return }
         let h = height(of: view)
         var f = window.frame
         f.origin.y += f.height - h
@@ -158,7 +154,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     // MARK: Files in
 
     @objc func choose() {
-        guard page != .working else { return }
+        guard page != .working, window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
@@ -186,8 +182,8 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         return true
     }
 
-    /// New selection: options for it
-    func open(_ dropped: [URL]) {
+    /// New selection: options for it. `message`: why the last try didn't work, shown in the page
+    func open(_ dropped: [URL], message: (title: String, text: String, warning: Bool)? = nil) {
         guard page != .working, !dropped.isEmpty else { return }
         var seen = Set<URL>()
         var files = dropped.filter { seen.insert($0).inserted }
@@ -195,9 +191,16 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         if page == .options, let d = dialog {
             let had = Set(d.files)
             let new = files.filter { !had.contains($0) }
-            if new.isEmpty { front(); return }
+            if new.isEmpty {
+                // the same files from a right-click message: its reason in the page that is already open
+                if let message { d.showMessage(message.title, message.text, warning: message.warning); refit() }
+                front()
+                return
+            }
             files = d.files + new
         }
+        // back after a failure: the same size as before, to change only what didn't work
+        let keptSize = message != nil ? dialog?.sizeChoice : nil
         dialog?.discard()
         weak var made: ConvertDialog?   // weak: the dialog holds this closure
         guard let d = ConvertDialog(files: files, in: window, done: { [weak self] action in
@@ -214,13 +217,19 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         made = d
         dialog = d
         d.onResize = { [weak self] in self?.refit() }
+        if let keptSize { d.sizeChoice = keptSize }
         d.prepare()
+        if let message { d.showMessage(message.title, message.text, warning: message.warning) }
+        // new files over a search for updates: its answer isn't wanted on top of them anymore
+        if page == .notice { Updater.dismiss() }
+        noticeReturn = nil
         go(to: d.view, .options)
         front()
         d.focus()
     }
 
     func reset() {
+        noticeReturn = nil
         dialog?.discard()
         dialog = nil
         progressPage = nil
@@ -233,6 +242,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     func started(_ job: Job, title: String) {
         page = .working
         lastProgress = nil
+        running = (job.files, title)
         let t = UUID()
         token = t
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -245,6 +255,33 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         }
     }
 
+    /// A protected PDF (or pages to keep) in the middle of the job: a page asking for it instead of the progress, then the progress again
+    func ask(_ file: URL, _ what: PasswordPage.Ask, then: @escaping (String?) -> Void) {
+        // the progress page that is still to come must not cover this page
+        token = UUID()
+        var answered = false
+        let finish: (String?) -> Void = { [weak self] answer in
+            guard !answered else { return }
+            answered = true
+            self?.pendingAnswer = nil
+            then(answer)
+            // cancelled: the job ends and the options come back on their own
+            guard answer != nil, let self, self.page == .working, let (files, title) = self.running else { return }
+            let p = self.progressPage ?? ProgressPage(files: files, title: title)
+            p.onStop = { [weak self] in self?.onStop() }
+            self.progressPage = p
+            if let (value, started) = self.lastProgress { p.update(value, started: started) }
+            self.go(to: p, .working)
+        }
+        pendingAnswer = finish
+        let p = PasswordPage(file: file, ask: what)
+        p.onAnswer = finish
+        p.onResize = { [weak self] in self?.refit() }
+        go(to: p, .working)
+        front()
+        p.focus()
+    }
+
     func progress(_ value: Double?, started: Date) {
         lastProgress = (value, started)
         progressPage?.update(value, started: started)
@@ -254,16 +291,22 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     func finished(_ job: Job, outputs: [URL], message: String?, isError: Bool, cancelled: Bool) {
         token = UUID()
         progressPage = nil
+        running = nil
         let made = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let message = message.map { Converter.withoutName($0, files: job.files) }
         if cancelled || (message != nil && made.isEmpty) {
-            reopen(job.files)
-            if let message { alert(message, title: Converter.outcomeTitle(job.action, isError: isError, someDone: false), isError: isError) }
+            // back to the options, the reason in the page; the same choice stays selected to change it
+            page = .empty
+            open(job.files, message: message.map { (Converter.outcomeTitle(job.action, isError: isError, someDone: false), $0, isError) })
+            showDeferredNotice()
             return
         }
-        guard !made.isEmpty else { reset(); return }
+        guard !made.isEmpty else { reset(); showDeferredNotice(); return }
         // from a folder only part may have been converted: then no comparison
         let comparable = job.action.hasPrefix("arc.pack") || !job.files.contains(where: Kinds.isFolder)
-        let done = DonePage(outputs: made, before: comparable ? job.files.reduce(0) { $0 + FileHeader.size(of: $1) } : 0)
+        // part of the files worked: the result stays, below it what was left out
+        let note = message.map { (Converter.outcomeTitle(job.action, isError: isError, someDone: true), $0, isError) }
+        let done = DonePage(outputs: made, before: comparable ? job.files.reduce(0) { $0 + FileHeader.size(of: $1) } : 0, message: note)
         NSAccessibility.post(element: window, notification: .announcementRequested,
                              userInfo: [.announcement: L("Fertig", "Done"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         done.onReveal = { NSWorkspace.shared.activateFileViewerSelecting(made) }
@@ -271,33 +314,42 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         go(to: done, .done)
         // don't pull the window to the front while working in another app, or when Finder just showed the result
         if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
-        else if !Settings.revealAfter { front() }
-        // part of the files worked: the result stays, the alert says what was left out
-        if let message { alert(message, title: Converter.outcomeTitle(job.action, isError: isError, someDone: true), isError: isError) }
+        else { front() }
+        showDeferredNotice()
     }
 
-    /// Alert on the window; Escape and ⌘U close it like the ones after a right-click
-    private func alert(_ text: String, title: String, isError: Bool) {
-        let a = NSAlert.leftAligned()
-        a.alertStyle = isError ? .warning : .informational
-        a.messageText = title
-        a.informativeText = text
-        a.addButton(withTitle: "OK")
-        let sheet = a.window
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let escape = e.keyCode == 53 && mods.isEmpty
-            let commandU = mods == .command && e.charactersIgnoringModifiers?.lowercased() == "u"
-            guard escape || commandU, let self, self.window.attachedSheet === sheet else { return e }
-            self.window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
-            return nil
+    // MARK: Updates
+
+    /// Page that was showing before an update page, to go back to with "Later" or "OK"
+    private var noticeReturn: (view: NSView, page: Page)?
+    /// Came while converting: shown once the job is done
+    private var deferredNotice: NSView?
+
+    /// An update page (searching, up to date, ready, ...) in place of the current page
+    func showNotice(_ view: NSView) {
+        if page == .working { deferredNotice = view; return }
+        if page != .notice, let current { noticeReturn = (current, page) }
+        go(to: view, .notice)
+        front()
+        // no focus ring on open, as on the other pages
+        window.makeFirstResponder(nil)
+    }
+
+    /// Back to the page before the update pages
+    func closeNotice() {
+        guard page == .notice else { return }
+        if let (view, p) = noticeReturn, view !== current {
+            noticeReturn = nil
+            go(to: view, p)
+        } else {
+            reset()
         }
-        a.beginSheetModal(for: window) { _ in if let monitor { NSEvent.removeMonitor(monitor) } }
     }
 
-    private func reopen(_ files: [URL]) {
-        page = .empty
-        open(files)
+    private func showDeferredNotice() {
+        guard let v = deferredNotice else { return }
+        deferredNotice = nil
+        showNotice(v)
     }
 
     // MARK: Window
@@ -308,6 +360,9 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // an update search still running shouldn't open the window again for its answer
+        if page == .notice { Updater.dismiss() }
+        pendingAnswer?(nil)
         dialog?.discard()
         onClose()
     }
@@ -479,7 +534,8 @@ private struct EmptyState: View {
                         .font(.system(size: NSFont.smallSystemFontSize))
                         .foregroundStyle(.secondary)
                 }
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer()
@@ -490,6 +546,9 @@ private struct EmptyState: View {
         }
         .padding(20)
         .frame(width: AppWindow.width)
+        // a click anywhere in the empty window chooses files, like the "Open" button
+        .contentShape(Rectangle())
+        .onTapGesture(perform: choose)
         .animation(.easeOut(duration: 0.15), value: on)
     }
 }
@@ -530,6 +589,8 @@ final class ProgressPage: NSStackView {
     var onStop: () -> Void = {}
     private let header: FileHeader
     private let bar = NSProgressIndicator()
+    private var stop: NSButton!
+    private var stopping = false
 
     init(files: [URL], title: String) {
         header = FileHeader(files: files, title: title, subtitle: L("Bitte warten …", "Please wait…"))
@@ -541,7 +602,7 @@ final class ProgressPage: NSStackView {
         bar.isIndeterminate = true
         bar.startAnimation(nil)
 
-        let stop = ActionButton(L("Stoppen", "Stop"), self, #selector(stopPressed))
+        stop = ActionButton(L("Stoppen", "Stop"), self, #selector(stopPressed))
         stop.keyEquivalent = "\u{1b}"
         stop.widthAnchor.constraint(greaterThanOrEqualToConstant: 92).isActive = true
         let buttons = NSStackView()
@@ -559,15 +620,54 @@ final class ProgressPage: NSStackView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private var last: (value: Double?, started: Date)?
+    private var changedAt = Date()
+    private var ticker: Timer?
+
     func update(_ value: Double?, started: Date) {
-        if let value {
+        if value != last?.value { changedAt = Date() }
+        last = (value, started)
+        // like Finder: the bar moves on its own while preparing, and fills once there is real progress
+        if let value, value > 0 {
             if bar.isIndeterminate { bar.stopAnimation(nil); bar.isIndeterminate = false }
             bar.doubleValue = value
         }
-        header.subtitle = ProgressPanel.detail(progress: value, started: started)
+        if !stopping { header.subtitle = ProgressPanel.detail(progress: value, started: started) }
     }
 
-    @objc private func stopPressed() { onStop() }
+    /// Once a second: the time left counts on between reports, and a step that reports nothing for a while
+    /// (unpacking, a big file inside an archive) gets the moving bar again, so it never looks stuck
+    private func tick() {
+        guard !stopping, let (value, started) = last, let value, value > 0, value < 1 else { return }
+        header.subtitle = ProgressPanel.detail(progress: value, started: started)
+        if !bar.isIndeterminate, Date().timeIntervalSince(changedAt) > 4 { bar.isIndeterminate = true; bar.startAnimation(nil) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        ticker?.invalidate()
+        ticker = nil
+        guard window != nil else { return }
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
+    }
+
+    func done() {
+        last = nil
+        if bar.isIndeterminate { bar.stopAnimation(nil); bar.isIndeterminate = false }
+        bar.doubleValue = 1
+        header.subtitle = L("Fertig", "Done")
+    }
+
+    /// Stopping can take a moment (the tool finishes its current step): said right away, the button can't be pressed twice
+    @objc private func stopPressed() {
+        guard !stopping else { return }
+        stopping = true
+        stop.isEnabled = false
+        header.subtitle = L("Wird gestoppt …", "Stopping…")
+        onStop()
+    }
 }
 
 /// Result: preview of the new file, "Done" with its size, "Show in Finder" and "Done"
@@ -576,13 +676,13 @@ final class DonePage: NSStackView {
     var onDone: () -> Void = {}
 
     /// `before`: size of the original files, shown as "4.1 MB → 1.2 MB" so it's clear what changed
-    init(outputs: [URL], before: Int = 0) {
+    init(outputs: [URL], before: Int = 0, message: (title: String, text: String, warning: Bool)? = nil) {
         let bytes = outputs.reduce(0) { $0 + FileHeader.size(of: $1) }
         var size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         let old = ByteCountFormatter.string(fromByteCount: Int64(before), countStyle: .file)
         if before > 0, old != size { size = old + " → " + size }
         let header = FileHeader(files: outputs,
-                                title: outputs.count == 1 ? outputs[0].lastPathComponent : L("\(outputs.count) Dateien", "\(outputs.count) Files"),
+                                title: fileTitle(outputs),
                                 subtitle: L("Fertig", "Done") + " · " + size)
         super.init(frame: .zero)
 
@@ -599,10 +699,17 @@ final class DonePage: NSStackView {
         buttons.addView(done, in: .trailing)
         buttons.spacing = 12
 
-        setViews([header, buttons], in: .top)
+        var views: [NSView] = [header]
+        if let message {
+            header.warning = message.warning
+            views.append(MessageView(text: message.text))
+            MessageView.announce(message.title, message.text)
+        }
+        setViews(views + [buttons], in: .top)
         orientation = .vertical
         alignment = .leading
         spacing = 20
+        if message != nil { setCustomSpacing(10, after: header) }
         edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         widthAnchor.constraint(equalToConstant: AppWindow.width).isActive = true
         buttons.widthAnchor.constraint(equalTo: widthAnchor, constant: -40).isActive = true
@@ -612,6 +719,12 @@ final class DonePage: NSStackView {
 
     @objc private func revealPressed() { onReveal() }
     @objc private func donePressed() { onDone() }
+
+    /// Escape and ⌘. close it like "Done"
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if NoticePage.isEscape(event) { onDone(); return true }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 /// Buttons at the bottom of a page: regular size like the pop-up menus above them, as in Finder dialogs
@@ -634,4 +747,15 @@ final class TitleLabel: NSTextField {
         refresh()
     }
     @objc private func refresh() { textColor = window?.isKeyWindow == true ? .labelColor : .tertiaryLabelColor }
+}
+
+extension NSWindow {
+    /// Centered on the screen with the mouse pointer, slightly above the middle like macOS dialogs.
+    /// `step`: moved down and right, so a second window doesn't sit exactly on top of the first.
+    func placeOnMouseScreen(step: CGFloat = 0) {
+        let mouse = NSEvent.mouseLocation
+        guard let v = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.visibleFrame else { return }
+        let f = frame
+        setFrameOrigin(NSPoint(x: v.midX - f.width / 2 + step, y: v.minY + v.height * 0.62 - f.height / 2 - step))
+    }
 }

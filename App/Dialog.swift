@@ -27,9 +27,10 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     private var pages: NSTextField?
     private var pagesRow: NSGridRow?
     private var ok: NSButton!
-    /// last size step per kind, only while the app runs: a small size shouldn't silently stick for the next photos
-    private static var lastSize: [String: String] = [:]
     private var stack: NSStackView!
+    private var headerView: FileHeader?
+    /// Why the last try didn't work shows below the file name; gone as soon as something is changed
+    private var hasMessage = false
     private var answered = false
     /// true: lives inside the app window (opened directly), which stays open on Cancel and Convert
     private let adopted: Bool
@@ -174,7 +175,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
         case .video:
             let list = [("mp4", "MP4"), ("mov", "MOV"), ("gif", "GIF"), ("-", ""), ("mkv", "MKV"), ("webm", "WebM"),
-                        ("-", ""), ("#", L("Nur Ton", "Audio only")), ("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV")]
+                        ("-", ""), ("#", L("Nur Ton", "Audio Only")), ("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV")]
             main = popup(list, fallback: single == "mp4" ? "mov" : "mp4")
             _ = row("Format:", main)
             let s = popup([], remember: false)
@@ -190,16 +191,16 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
         case .media:
             // Videos and audio together: everything becomes audio in the chosen format
-            let list = [("compress", L("Verkleinern", "Make smaller")), ("-", ""), ("#", L("Nur Ton", "Audio only"))] + Self.audioTargets
+            let list = [("compress", L("Verkleinern", "Make Smaller")), ("-", ""), ("#", L("Nur Ton", "Audio Only"))] + Self.audioTargets
             main = popup(list, fallback: "mp3")
             smallerHint()
             _ = row("Format:", main)
 
         case .pdf:
-            var list: [(String, String)] = [("compress", L("Verkleinern", "Make smaller")), ("compress2", L("Stark verkleinern", "Make much smaller")), ("-", ""),
-                                            ("split", L("Seiten einzeln speichern", "Save pages separately")), ("pick", L("Seiten auswählen", "Choose pages"))]
+            var list: [(String, String)] = [("compress", L("Verkleinern", "Make Smaller")), ("compress2", L("Stark verkleinern", "Make Much Smaller")), ("-", ""),
+                                            ("split", L("Seiten einzeln speichern", "Save Pages Separately")), ("pick", L("Seiten auswählen", "Choose Pages"))]
             if multi { list.append(("merge", L("Zusammenfügen", "Merge"))) }
-            list += [("-", ""), ("rotateR", L("Nach rechts drehen", "Rotate right")), ("rotateL", L("Nach links drehen", "Rotate left")),
+            list += [("-", ""), ("rotateR", L("Nach rechts drehen", "Rotate Right")), ("rotateL", L("Nach links drehen", "Rotate Left")),
                      ("-", ""), ("jpg", L("In Bilder umwandeln", "Convert to Images")), ("docx", L("In Word umwandeln", "Convert to Word")),
                      ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
             // protected PDFs can lose their password, the others get one
@@ -208,6 +209,11 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             if locked.contains(false) { list.append(("lock", L("Mit Passwort schützen", "Protect with Password"))) }
             if locked.contains(true) { list.append(("unlock", L("Passwort entfernen", "Remove Password"))) }
             main = popup(list, fallback: locked.contains(false) ? "compress" : "unlock")
+            // a single page can't be split or picked from: greyed out, as macOS does, instead of a note afterwards
+            if contents.count == 1, let doc = PDFDocument(url: contents[0]), !doc.isLocked, doc.pageCount < 2 {
+                for item in main.itemArray where ["split", "pick"].contains(item.representedObject as? String) { item.isEnabled = false }
+                if main.selectedItem?.isEnabled == false { main.select(main.itemArray.first { $0.representedObject as? String == "compress" }) }
+            }
             _ = row(L("Aktion:", "Action:"), main)
             let f = NSTextField(string: "")
             f.placeholderString = L("z. B. 1-3, 5, 8-", "e.g. 1-3, 5, 8-")
@@ -247,7 +253,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         case .merge:
             var list = [("merge", L("Zu einer PDF zusammenfügen", "Merge into one PDF")), ("each", L("Je eine PDF", "One PDF Each"))]
             // only pictures and PDFs: those can also each be made smaller
-            if contents.allSatisfy({ [.image, .pdf].contains(Kinds.kind($0)) }) { list += [("-", ""), ("compress", L("Verkleinern", "Make smaller"))] }
+            if contents.allSatisfy({ [.image, .pdf].contains(Kinds.kind($0)) }) { list += [("-", ""), ("compress", L("Verkleinern", "Make Smaller"))] }
             main = popup(list, fallback: "merge")
             _ = row(L("Aktion:", "Action:"), main)
 
@@ -260,7 +266,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 default: false
                 }
             }
-            var list = [("compress", L("Verkleinern", "Make smaller"))]
+            var list = [("compress", L("Verkleinern", "Make Smaller"))]
             if needsCompat { list.insert(("compat", L("JPEG und MP4", "JPEG and MP4")), at: 0) }
             // with songs among them, "JPEG and MP4" would leave most files untouched
             let songs = contents.contains { Kinds.kind($0) == .audio }
@@ -299,7 +305,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         cancel.widthAnchor.constraint(greaterThanOrEqualToConstant: 92).isActive = true
         ok.widthAnchor.constraint(equalTo: cancel.widthAnchor).isActive = true
 
-        stack = NSStackView(views: [header(), grid, buttons])
+        let top = header()
+        headerView = top as? FileHeader
+        stack = NSStackView(views: [top, grid, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 20
@@ -436,7 +444,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         return p
     }
 
-    /// "Make smaller" turns lossless audio into M4A: said on the menu item
+    /// "Make Smaller" turns lossless audio into M4A: said on the menu item
     private func smallerHint() {
         let lossless = contents.contains { Kinds.kind($0) == .audio && !["mp3", "opus", "ogg", "m4a", "aac", "m4b"].contains(Kinds.norm($0)) }
         guard lossless else { return }
@@ -449,12 +457,32 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     private func id(_ p: NSPopUpButton?) -> String { p?.selectedItem?.representedObject as? String ?? "" }
     private func on(_ b: NSButton?) -> Bool { b?.isEnabled == true && b?.state == .on }
 
-    @objc private func changed() { update() }
+    @objc private func changed() { clearMessage(); update() }
+
+    /// What went wrong, shown in the page instead of an alert. `warning`: something failed (triangle on the icon);
+    /// without it, it's only a note ("Nothing to do").
+    func showMessage(_ title: String, _ text: String, warning: Bool) {
+        guard let h = headerView else { return }
+        h.note = text
+        h.warning = warning
+        hasMessage = true
+        MessageView.announce(title, text)
+    }
+
+    private func clearMessage() {
+        guard hasMessage, let h = headerView else { return }
+        hasMessage = false
+        h.note = nil
+        h.warning = false
+        resize()
+    }
 
     private func update() {
         let m = id(main)
         // the button says what happens
-        ok.title = m.hasPrefix("pack:") ? L("Packen", "Archive") : m == "unpack" ? L("Entpacken", "Unpack") : L("Umwandeln", "Convert")
+        // "…": the password comes next (right-click; the app window asks during the job)
+        ok.title = m.hasPrefix("pack:") ? L("Packen", "Archive") : m == "unpack" ? L("Entpacken", "Unpack")
+            : mode == .pdf && m == "lock" && !adopted ? L("Schützen …", "Protect…") : L("Umwandeln", "Convert")
         if m.hasPrefix("pack:") || mode == .pack {
             for c in [size as NSControl?, strip, mute] { c?.isEnabled = false }
             if pagesRow?.isHidden == false { pagesRow?.isHidden = true; resize() }
@@ -469,11 +497,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             let fixedName = m == "ico" ? "256 × 256" : L("Originalgröße", "Actual Size")
             setSizes(fixed ? [("", titled(fixedName, total { imageBytes($0, m, nil) }))] : imageSizes(m), keepOriginal: m != single || on(strip))
             size?.isEnabled = !fixed
-            strip?.isEnabled = !fixed
+            // GIFs hold no location or camera data
+            strip?.isEnabled = !fixed && exts != ["gif"]
             already = m == single && id(size).isEmpty && !on(strip)
         case .video:
             if Self.audioOnly.contains(m) {
-                setSizes([("", titled(L("Nur Ton", "Audio only"), total { audioBytes($0, m) }))])
+                setSizes([("", titled(L("Nur Ton", "Audio Only"), total { audioBytes($0, m) }))])
             } else if m == "gif" {
                 // 15 frames a second, at most 720 wide, as the converter makes it
                 setSizes([("", titled(L("Automatisch", "Automatic"), total(gifBytes)))])
@@ -676,9 +705,16 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }()
 
     /// The size the user picked; kept while the format changes, even if a format briefly offers no sizes
-    private lazy var chosenSize = Self.lastSize[mode.rawValue] ?? ""
+    /// Starts at the actual size every time: the size from the last files (maybe a different project) doesn't carry over
+    private var chosenSize = ""
+    /// The size picked here, to keep it when the same files come back after a failure
+    var sizeChoice: String {
+        get { chosenSize }
+        set { chosenSize = newValue }
+    }
 
     @objc private func sizeChanged() {
+        clearMessage()
         chosenSize = id(size)
         update()
     }
@@ -705,7 +741,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     private func resize() {
         if adopted { onResize?(); return }
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible, shownPage == nil || shownPage === stack else { return }
         stack.layoutSubtreeIfNeeded()
         var f = window.frame
         let content = window.frameRect(forContentRect: NSRect(origin: .zero, size: ownSize))
@@ -754,14 +790,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     func show(offset: Int = 0) {
         window.layoutIfNeeded()
         window.setContentSize(ownSize)
-        // centered on the screen with the mouse pointer, slightly above center like macOS dialogs
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        if let v = screen?.visibleFrame {
-            let f = window.frame
-            let step = CGFloat(offset % 8) * 24
-            window.setFrameOrigin(NSPoint(x: v.midX - f.width / 2 + step, y: v.minY + v.height * 0.62 - f.height / 2 - step))
-        }
+        window.placeOnMouseScreen(step: CGFloat(offset % 8) * 24)
         // Appear only once Isomer is the active app: otherwise the window first shows up inactive
         // and switches a moment later, which looks jumpy compared to Apple's windows
         NSApp.activate(ignoringOtherApps: true)
@@ -791,6 +820,12 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     @objc private func okPressed() {
         // not after Cancel: Return while the window is still fading out
         guard ok.isEnabled, !answered, !fading, window.attachedSheet == nil else { return }
+        // protecting a PDF: the new password is the next step in this window; Cancel there goes back to the options
+        if !adopted, action() == "pdf.lock", newPassword == nil { return askNewPassword() }
+        askWhereThenCommit()
+    }
+
+    private func askWhereThenCommit() {
         guard Settings.askWhere else { return commit() }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -810,10 +845,73 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         guard !answered, !fading else { return }
         answered = true
         if Settings.rememberChoice { defaults.set(id(main), forKey: "letzte.\(mode.rawValue)") }
-        if size?.isEnabled == true { Self.lastSize[mode.rawValue] = id(size) }
         let a = action()
-        if !adopted { fadeOut() }
         done(a)
+        // not taken over as the job's window (see `handOver`): gone
+        if !adopted && !handedOver { fadeOut() }
+    }
+
+    /// The password the PDFs get, asked before the job starts (right-click only; the app window asks during the job)
+    private(set) var newPassword: String?
+    /// The page showing in the window: the options, or the password step
+    private var shownPage: NSView?
+
+    private func askNewPassword() {
+        let file = contents.first { Kinds.kind($0) == .pdf } ?? files[0]
+        let p = PasswordPage(file: file, ask: .protect)
+        p.onAnswer = { [weak self] answer in
+            guard let self, !self.answered, !self.fading else { return }
+            guard let answer else { return self.swap(to: self.stack) { self.focus() } }
+            self.newPassword = answer
+            self.askWhereThenCommit()
+        }
+        p.onResize = { [weak self, weak p] in
+            guard let self, let p, self.shownPage === p else { return }
+            self.swap(to: p, refitOnly: true)
+        }
+        swap(to: p) { p.focus() }
+    }
+
+    /// Crossfade to another page of this window, the top edge staying where it is (as in the app window)
+    private func swap(to view: NSView, refitOnly: Bool = false, then: (() -> Void)? = nil) {
+        guard let content = window.contentView else { return }
+        let old = shownPage ?? stack!
+        if !refitOnly {
+            guard view !== old else { return }
+            shownPage = view
+            old.removeFromSuperview()
+            content.subviews.filter { $0 === view }.forEach { $0.removeFromSuperview() }
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.topAnchor.constraint(equalTo: content.topAnchor, constant: AppWindow.topInset),
+                view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            ])
+            // the old page fades out on a snapshot, so its buttons are gone at once (Return and Escape act on the new page)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let shot = old.bitmapImageRepForCachingDisplay(in: old.bounds) {
+                old.cacheDisplay(in: old.bounds, to: shot)
+                let image = NSImageView(frame: old.frame)
+                image.image = NSImage(size: old.bounds.size)
+                image.image?.addRepresentation(shot)
+                image.autoresizingMask = [.minYMargin]
+                content.addSubview(image, positioned: .below, relativeTo: view)
+                view.alphaValue = 0
+                NSAnimationContext.runAnimationGroup({ c in
+                    c.duration = 0.22
+                    c.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    image.animator().alphaValue = 0
+                    view.animator().alphaValue = 1
+                }, completionHandler: { image.removeFromSuperview() })
+            }
+        }
+        view.layoutSubtreeIfNeeded()
+        let h = AppWindow.topInset + ceil(view.fittingSize.height)
+        let frame = window.frame
+        var f = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: window.contentRect(forFrameRect: frame).width, height: h))
+        f.origin = NSPoint(x: frame.minX, y: frame.maxY - f.height)
+        window.setFrame(f, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        then?()
     }
 
     @objc private func cancelPressed() {
@@ -831,6 +929,17 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     /// Already answered or fading out
     var isClosing: Bool { answered || fading }
     func bringToFront() { Activation.bring(window) }
+    var frame: NSRect { window.frame }
+
+    private var handedOver = false
+    /// The job of this window starts right away: the window itself shows its progress instead of closing
+    /// (only right after "Convert", see `commit`)
+    func handOver() -> (window: NSWindow, page: NSView)? {
+        guard !adopted, answered, !fading, !handedOver, window.isVisible else { return nil }
+        handedOver = true
+        window.delegate = nil
+        return (window, shownPage ?? stack)
+    }
 
     /// Quick fade instead of vanishing at once; the window is closed when it's gone
     private var fading = false
@@ -848,11 +957,23 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         })
     }
 
+    /// After a right-click Isomer has no Dock icon: it gets one, so the minimized window can be brought back
+    func windowWillMiniaturize(_ notification: Notification) {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    }
+
+    /// The close button fades out like Cancel instead of vanishing at once
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if adopted { return true }
+        if !answered && !fading && window.attachedSheet == nil { cancelPressed() }
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) { dismiss() }
 }
 
 extension ConvertDialog: NSTextFieldDelegate {
-    func controlTextDidChange(_ obj: Notification) { update() }
+    func controlTextDidChange(_ obj: Notification) { clearMessage(); update() }
 }
 
 /// File preview with name and a gray line below, as at the top of the "Convert" window
@@ -900,14 +1021,106 @@ final class FileHeader: NSStackView {
         beginDraggingSession(with: Array(items), event: event, source: self)
     }
 
-    init(files: [URL], title: String, subtitle: String) {
-        super.init(frame: .zero)
+    convenience init(files: [URL], title: String, subtitle: String) {
         let icon: NSView = files.count > 1 ? StackIcon(files: files) : {
             let v = NSImageView(image: NSWorkspace.shared.icon(forFile: files[0].path))
             Thumbnail.load(files[0], size: 44) { v.image = $0 }
             v.imageScaling = .scaleProportionallyUpOrDown
             return v
         }()
+        self.init(icon: icon, title: title, subtitle: subtitle)
+    }
+
+    /// Lets the gray line wrap, for a reason or a longer status instead of one line of facts
+    private func wrapSubtitle() {
+        subtitleLabel.cell?.wraps = true
+        subtitleLabel.cell?.isScrollable = false
+        subtitleLabel.lineBreakMode = .byWordWrapping
+        subtitleLabel.maximumNumberOfLines = 10
+        subtitleLabel.isSelectable = true
+        subtitleLabel.preferredMaxLayoutWidth = 300
+    }
+
+    private var facts: String?
+    /// What went wrong, in place of the gray line below the name, as Finder and Software Update say it;
+    /// nil brings the line back. The triangle on the icon (`warning`) marks a failure.
+    var note: String? {
+        didSet {
+            if let note {
+                if facts == nil { facts = subtitleLabel.stringValue }
+                wrapSubtitle()
+                subtitleLabel.stringValue = note
+            } else if let facts {
+                subtitleLabel.stringValue = facts
+                self.facts = nil
+                subtitleLabel.cell?.wraps = false
+                subtitleLabel.lineBreakMode = .byTruncatingTail
+                subtitleLabel.maximumNumberOfLines = 1
+            }
+        }
+    }
+
+    /// The app icon instead of a file, for the update pages
+    convenience init(appTitle title: String, subtitle: String) {
+        // macOS icons leave about a tenth of transparent margin on each side; drawn without it,
+        // the icon is as large as the logo on the empty page and the window doesn't seem to change
+        let icon = NSApp.applicationIconImage ?? NSImage()
+        let fitted = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { r in
+            icon.draw(in: r.insetBy(dx: -r.width * 0.1, dy: -r.height * 0.1))
+            return true
+        }
+        let v = NSImageView(image: fitted)
+        v.imageScaling = .scaleProportionallyUpOrDown
+        self.init(icon: v, title: title, subtitle: subtitle)
+        // longer lines here ("The new version starts next time"): wrapped instead of cut off
+        wrapSubtitle()
+    }
+
+    private let icon: NSView
+    private var badge: NSImageView?
+
+    /// Yellow warning triangle on the icon, as macOS puts it on a file that has a problem
+    var warning = false {
+        didSet {
+            guard warning != oldValue else { return }
+            badge?.removeFromSuperview()
+            badge = nil
+            guard warning else { return }
+            let b = NSImageView(image: Self.warningImage)
+            b.frame = NSRect(x: 48 - 19, y: -2, width: 22, height: 22)
+            b.imageScaling = .scaleProportionallyUpOrDown
+            b.setAccessibilityLabel(L("Warnung", "Warning"))
+            icon.addSubview(b)
+            badge = b
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+            b.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.2
+                c.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                b.animator().alphaValue = 1
+            }
+        }
+    }
+
+    static let warningImage: NSImage = {
+        let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold).applying(.init(paletteColors: [.black, .systemYellow]))
+        let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: L("Warnung", "Warning"))?.withSymbolConfiguration(config) ?? NSImage()
+        // a thin shadow, so the yellow stays visible on light previews
+        return NSImage(size: NSSize(width: 22, height: 22), flipped: false) { r in
+            let sh = NSShadow()
+            sh.shadowColor = NSColor.black.withAlphaComponent(0.35)
+            sh.shadowBlurRadius = 1
+            sh.shadowOffset = NSSize(width: 0, height: -0.5)
+            sh.set()
+            let s = img.size
+            img.draw(in: NSRect(x: (r.width - s.width) / 2, y: (r.height - s.height) / 2, width: s.width, height: s.height))
+            return true
+        }
+    }()
+
+    init(icon: NSView, title: String, subtitle: String) {
+        self.icon = icon
+        super.init(frame: .zero)
         icon.widthAnchor.constraint(equalToConstant: 48).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 48).isActive = true
 

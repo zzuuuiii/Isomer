@@ -30,13 +30,14 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
       PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
       NOTES: ${{ inputs.notes }}
       BETA: ${{ github.event_name == 'workflow_dispatch' && inputs.beta }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build folder
         run: echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
@@ -149,7 +150,7 @@ jobs:
 
       - name: Keep the build
         if: steps.plan.outputs.go == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Isomer-${{ steps.plan.outputs.version }}
           path: ${{ runner.temp }}/build/Isomer.dmg
