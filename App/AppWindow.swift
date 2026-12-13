@@ -584,7 +584,7 @@ private struct LogoShape: Shape {
     }
 }
 
-/// Same layout as the options: file at the top, then the bar, "Stop" at the bottom right
+/// Compact like Finder's copy window: file, bar with the stop button beside it, status below
 final class ProgressPage: NSStackView {
     var onStop: () -> Void = {}
     private let header: FileHeader
@@ -593,7 +593,7 @@ final class ProgressPage: NSStackView {
     private var stopping = false
 
     init(files: [URL], title: String) {
-        header = FileHeader(files: files, title: title, subtitle: L("Bitte warten …", "Please wait…"))
+        header = FileHeader(files: files, title: title, subtitle: L("Wird vorbereitet …", "Preparing…"))
         super.init(frame: .zero)
         bar.style = .bar
         bar.setAccessibilityLabel(L("Fortschritt", "Progress"))
@@ -602,45 +602,68 @@ final class ProgressPage: NSStackView {
         bar.isIndeterminate = true
         bar.startAnimation(nil)
 
-        stop = ActionButton(L("Stoppen", "Stop"), self, #selector(stopPressed))
-        stop.keyEquivalent = "\u{1b}"
-        stop.widthAnchor.constraint(greaterThanOrEqualToConstant: 92).isActive = true
-        let buttons = NSStackView()
-        buttons.addView(stop, in: .trailing)
+        // the round x beside the bar, as Finder and Safari stop a running copy or download
+        let x = KeyButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("Stoppen", "Stop")) ?? NSImage(),
+                          target: self, action: #selector(stopPressed))
+        x.isBordered = false
+        x.imageScaling = .scaleProportionallyUpOrDown
+        x.contentTintColor = .tertiaryLabelColor
+        x.toolTip = L("Stoppen", "Stop")
+        x.setAccessibilityLabel(L("Stoppen", "Stop"))
+        x.keyEquivalent = "\u{1b}"
+        x.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        x.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        stop = x
+        let row = NSStackView(views: [bar, x])
+        row.spacing = 8
+        row.alignment = .centerY
+        header.insertRow(row)
+        header.allowTwoLineTitle()
 
-        setViews([header, bar, buttons], in: .top)
+        setViews([header], in: .top)
         orientation = .vertical
         alignment = .leading
-        spacing = 20
-        edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 20, right: 20)
         widthAnchor.constraint(equalToConstant: AppWindow.width).isActive = true
-        bar.widthAnchor.constraint(equalTo: widthAnchor, constant: -40).isActive = true
-        buttons.widthAnchor.constraint(equalTo: widthAnchor, constant: -40).isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     private var last: (value: Double?, started: Date)?
-    private var changedAt = Date()
     private var ticker: Timer?
 
     func update(_ value: Double?, started: Date) {
-        if value != last?.value { changedAt = Date() }
         last = (value, started)
         // like Finder: the bar moves on its own while preparing, and fills once there is real progress
         if let value, value > 0 {
             if bar.isIndeterminate { bar.stopAnimation(nil); bar.isIndeterminate = false }
             bar.doubleValue = value
         }
-        if !stopping { header.subtitle = ProgressPanel.detail(progress: value, started: started) }
+        if !stopping { header.subtitle = status(value, started) }
     }
 
-    /// Once a second: the time left counts on between reports, and a step that reports nothing for a while
-    /// (unpacking, a big file inside an archive) gets the moving bar again, so it never looks stuck
+    private var shownLeft: (seconds: Double, at: Date)?
+
+    /// The time left counts down steadily: a new estimate only replaces it when it is lower or clearly higher,
+    /// so "About 2 minutes" doesn't flip back and forth with every report
+    private func status(_ value: Double?, _ started: Date) -> String {
+        let elapsed = Date().timeIntervalSince(started)
+        guard let p = value, p > 0.03, elapsed > 3 else { shownLeft = nil; return ProgressPanel.detail(progress: value, started: started) }
+        let estimate = elapsed * (1 - p) / p
+        var left = estimate
+        if let s = shownLeft {
+            let counted = max(0, s.seconds - Date().timeIntervalSince(s.at))
+            if estimate > counted && estimate < counted * 1.3 + 5 { left = counted }
+        }
+        shownLeft = (left, Date())
+        return ProgressPanel.detail(progress: p, started: started, left: left)
+    }
+
+    /// Once a second: the time left counts on between reports. Like Finder, the bar stays filled once real progress is known
+    /// (switching back to the moving bar read as starting over)
     private func tick() {
         guard !stopping, let (value, started) = last, let value, value > 0, value < 1 else { return }
-        header.subtitle = ProgressPanel.detail(progress: value, started: started)
-        if !bar.isIndeterminate, Date().timeIntervalSince(changedAt) > 4 { bar.isIndeterminate = true; bar.startAnimation(nil) }
+        header.subtitle = status(value, started)
     }
 
     override func viewDidMoveToWindow() {
@@ -683,7 +706,7 @@ final class DonePage: NSStackView {
         if before > 0, old != size { size = old + " → " + size }
         let header = FileHeader(files: outputs,
                                 title: fileTitle(outputs),
-                                subtitle: L("Fertig", "Done") + " · " + size)
+                                subtitle: L("Fertig", "Done") + " – " + size)
         super.init(frame: .zero)
 
         header.dragFiles = outputs

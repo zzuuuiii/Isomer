@@ -202,7 +202,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             if multi { list.append(("merge", L("Zusammenfügen", "Merge"))) }
             list += [("-", ""), ("rotateR", L("Nach rechts drehen", "Rotate Right")), ("rotateL", L("Nach links drehen", "Rotate Left")),
                      ("-", ""), ("jpg", L("In Bilder umwandeln", "Convert to Images")), ("docx", L("In Word umwandeln", "Convert to Word")),
-                     ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
+                     ("md", L("In Markdown umwandeln", "Convert to Markdown")), ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
             // protected PDFs can lose their password, the others get one
             // the first PDFs are enough: opening thousands would hold up the window
             let locked = contents.prefix(50).map { PDFDocument(url: $0)?.isEncrypted == true }
@@ -223,7 +223,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
         case .document:
             var list = targets([("pdf", "PDF"), ("docx", "Word"), ("txt", L("Text", "Plain Text")),
-                                ("-", ""), ("odt", "OpenDocument"), ("rtf", "RTF"), ("html", "HTML"), ("epub", L("E-Book (EPUB)", "E-Book (EPUB)")),
+                                ("-", ""), ("odt", "OpenDocument"), ("rtf", "RTF"), ("html", "HTML"), ("md", "Markdown"), ("epub", L("E-Book (EPUB)", "E-Book (EPUB)")),
                                 ("mobi", "Kindle (MOBI)"), ("fb2", "FictionBook (FB2)")])
             // Pages opens Word, RTF and text
             if Converter.IWork.pages.installed != nil, exts.isSubset(of: ["docx", "doc", "rtf", "txt", "text"]) { list.append(("pages", "Pages")) }
@@ -370,7 +370,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     private func header() -> NSView {
         if hasFolder {
-            // folder: what's inside that will be converted, e.g. "Folder · 23 Images · 40 MB", or its whole size when packing
+            // folder: what's inside that will be converted, e.g. "Folder – 23 Images, 40 MB", or its whole size when packing
             let folders = files.allSatisfy(Kinds.isFolder)
             let title = files.count == 1 ? files[0].lastPathComponent
                 : folders ? L("\(files.count) Ordner", "\(files.count) Folders") : L("\(files.count) Objekte", "\(files.count) Items")
@@ -382,7 +382,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             } else {
                 parts.append(ByteCountFormatter.string(fromByteCount: Int64(packFacts.reduce(0) { $0 + $1.1 }), countStyle: .file))
             }
-            return FileHeader(files: files, title: title, subtitle: parts.compactMap { $0 }.joined(separator: " · "))
+            return FileHeader(files: files, title: title, subtitle: Isomer.facts(parts.compactMap { $0 }))
         }
         let bytes = files.reduce(0) { $0 + FileHeader.size(of: $1) }
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
@@ -390,7 +390,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         let several = files.count > 1
         let type = several ? formats : typeName(files[0])
         return FileHeader(files: files, title: several ? "\(files.count) \(countNoun)" : files[0].lastPathComponent,
-                          subtitle: missing ?? [type, sizeText].compactMap { $0 }.joined(separator: " · "))
+                          subtitle: missing ?? Isomer.facts([type, sizeText].compactMap { $0 }))
     }
 
     /// "JPEG, PNG" or "MP4, MP3" in selection order
@@ -482,7 +482,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         // the button says what happens
         // "…": the password comes next (right-click; the app window asks during the job)
         ok.title = m.hasPrefix("pack:") ? L("Packen", "Archive") : m == "unpack" ? L("Entpacken", "Unpack")
-            : mode == .pdf && m == "lock" && !adopted ? L("Schützen …", "Protect…") : L("Umwandeln", "Convert")
+            : mode == .pdf && m == "lock" && !adopted ? L("Schützen …", "Protect…")
+            : mode == .pdf && m == "unlock" && !adopted ? L("Entfernen …", "Remove…") : L("Umwandeln", "Convert")
         if m.hasPrefix("pack:") || mode == .pack {
             for c in [size as NSControl?, strip, mute] { c?.isEnabled = false }
             if pagesRow?.isHidden == false { pagesRow?.isHidden = true; resize() }
@@ -1078,6 +1079,24 @@ final class FileHeader: NSStackView {
 
     private let icon: NSView
     private var badge: NSImageView?
+    private let texts = NSStackView()
+
+    /// A title of up to two lines (a sentence with the file name in it, on the progress)
+    func allowTwoLineTitle() {
+        titleLabel.cell?.wraps = true
+        titleLabel.cell?.isScrollable = false
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.maximumNumberOfLines = 2
+        titleLabel.preferredMaxLayoutWidth = 300
+    }
+
+    /// A row between the name and the gray line, e.g. the progress bar, as in Finder's copy window
+    func insertRow(_ view: NSView) {
+        texts.insertView(view, at: 1, in: .top)
+        texts.setCustomSpacing(6, after: titleLabel)
+        texts.setCustomSpacing(4, after: view)
+        view.widthAnchor.constraint(equalToConstant: 300).isActive = true
+    }
 
     /// Yellow warning triangle on the icon, as macOS puts it on a file that has a problem
     var warning = false {
@@ -1135,7 +1154,7 @@ final class FileHeader: NSStackView {
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 300).isActive = true
 
-        let texts = NSStackView(views: [titleLabel, subtitleLabel])
+        texts.setViews([titleLabel, subtitleLabel], in: .top)
         texts.orientation = .vertical
         texts.alignment = .leading
         texts.spacing = 2

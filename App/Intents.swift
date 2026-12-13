@@ -5,13 +5,13 @@ import Cocoa
 // new files are saved next to the originals, as everywhere else in Isomer.
 
 enum TargetFormat: String, AppEnum {
-    case jpg, png, heic, webp, gif, pdf, mp4, mov, mp3, m4a, wav, docx, txt, epub
+    case jpg, png, heic, webp, gif, pdf, mp4, mov, mp3, m4a, wav, docx, txt, md, epub
 
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Format"
     static let caseDisplayRepresentations: [TargetFormat: DisplayRepresentation] = [
         .jpg: "JPEG", .png: "PNG", .heic: "HEIC", .webp: "WebP", .gif: "GIF", .pdf: "PDF",
         .mp4: "MP4", .mov: "MOV", .mp3: "MP3", .m4a: "M4A", .wav: "WAV",
-        .docx: "Word", .txt: "Text", .epub: "EPUB",
+        .docx: "Word", .txt: "Text", .md: "Markdown", .epub: "EPUB",
     ]
 }
 

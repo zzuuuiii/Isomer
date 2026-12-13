@@ -22,6 +22,7 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
     private(set) var isMinimized = false
     /// The files of the running job, for its progress right after a question was answered
     private var jobFiles: [URL] = []
+    private var jobAction = ""
     /// The window shows what went wrong after a right-click and waits for "OK"
     var showsMessage: Bool { messageClose != nil }
     private var messageClose: (() -> Void)?
@@ -153,11 +154,11 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
         window.placeOnMouseScreen()
     }
 
-    /// "HEIF Image · 72 KB", or the size of all files
+    /// "HEIF Image – 72 KB", or the size of all files
     private static func describe(_ files: [URL]) -> String {
         let size = ByteCountFormatter.string(fromByteCount: Int64(files.reduce(0) { $0 + FileHeader.size(of: $1) }), countStyle: .file)
         guard files.count == 1, let type = (try? files[0].resourceValues(forKeys: [.contentTypeKey]).contentType)?.localizedDescription else { return size }
-        return type + " · " + size
+        return facts([type, size])
     }
 
     /// Brings the window up for something that needs an answer, active and in front
@@ -185,15 +186,17 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
     }
 
     /// After a right-click there is no app window: this window itself turns into the message, instead of a second pop-up.
-    /// It stays until "OK". `openInApp`: shows the files in the app window, to try other settings.
-    func showMessage(files: [URL], title text: String, detail: String, warning: Bool, at frame: NSRect? = nil, openInApp: (() -> Void)?, done: @escaping () -> Void) {
+    /// It stays until "OK". `openInApp`: shows the files again to try other settings; `back`: in the options window
+    /// the job came from ("Back"), otherwise in the app window ("Open in Isomer").
+    func showMessage(files: [URL], title text: String, detail: String, warning: Bool, at frame: NSRect? = nil, back: Bool = false,
+                     openInApp: (() -> Void)?, done: @escaping () -> Void) {
         let header = FileHeader(files: files, title: fileTitle(files),
                                 subtitle: Self.describe(files))
         header.note = detail
         header.warning = warning
         let close: () -> Void = { [weak self] in self?.closeMessage(then: done) }
         var choices: [NoticePage.Choice] = []
-        if let openInApp { choices.append(.init(title: L("In Isomer öffnen", "Open in Isomer")) { openInApp(); close() }) }
+        if let openInApp { choices.append(.init(title: back ? L("Zurück", "Back") : L("In Isomer öffnen", "Open in Isomer")) { openInApp(); close() }) }
         choices.append(.init(title: "OK", isDefault: true, action: close))
         let message = NoticePage(header: header, choices: choices)
         messageClose = close
@@ -247,7 +250,7 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
         questionDone = nil
         done(a)
         // answered: the progress again right away, not the question with the typed password until the next step
-        if a != nil, !jobFiles.isEmpty, messageClose == nil, questionDone == nil { update(files: jobFiles, progress: nil, started: Date()) }
+        if a != nil, !jobFiles.isEmpty, messageClose == nil, questionDone == nil { update(files: jobFiles, action: jobAction, progress: nil, started: Date()) }
     }
 
     private func refit(_ view: NSView) {
@@ -263,12 +266,13 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
     }
 
     /// File and bar for the current job
-    func update(files: [URL], progress: Double?, started: Date) {
+    func update(files: [URL], action: String, progress: Double?, started: Date) {
         jobFiles = files
+        jobAction = action
         guard messageClose == nil, questionDone == nil else { return }
         if files != shownFiles || progressPage == nil {
             shownFiles = files
-            let p = ProgressPage(files: files, title: fileTitle(files))
+            let p = ProgressPage(files: files, title: JobText.title(action, files: files))
             p.onStop = { [weak self] in self?.onCancel() }
             progressPage = p
             go(to: p)
@@ -277,14 +281,16 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
         progressPage?.update(progress, started: started)
     }
 
-    /// "42 % · About 2 minutes" / "Please wait…"
-    static func detail(progress: Double?, started: Date) -> String {
+    /// "42 % – About 2 minutes", as Finder words it. Only three states, so the line doesn't keep changing:
+    /// preparing (no percentage yet), the time being worked out, the time left.
+    /// `left`: the time left as shown so far (smoothed by the progress page), instead of working it out again
+    static func detail(progress: Double?, started: Date, left: Double? = nil) -> String {
         let elapsed = Date().timeIntervalSince(started)
-        guard let p = progress else { return L("Bitte warten …", "Please wait…") }
-        if p <= 0 { return L("Wird vorbereitet …", "Preparing…") }
-        let estimate = L("Verbleibende Zeit berechnen …", "Estimating time remaining…")
-        if Int(p * 100) == 0 { return estimate }   // "0 %" while it runs reads as stuck
-        return L("\(Int(p * 100)) %", "\(Int(p * 100))%") + " · " + (p > 0.03 && elapsed > 3 ? remaining(elapsed * (1 - p) / p) : estimate)
+        // "0 %" while it runs reads as stuck
+        guard let p = progress, Int(p * 100) > 0 else { return L("Wird vorbereitet …", "Preparing…") }
+        let percent = L("\(Int(p * 100)) %", "\(Int(p * 100))%") + " – "
+        guard p > 0.03, elapsed > 3 else { return percent + L("Verbleibende Zeit wird berechnet …", "Estimating time remaining…") }
+        return percent + remaining(left ?? elapsed * (1 - p) / p)
     }
 
     static func remaining(_ s: Double) -> String {

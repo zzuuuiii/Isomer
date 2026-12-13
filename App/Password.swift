@@ -38,7 +38,7 @@ final class PasswordPage: NSStackView, NSTextFieldDelegate {
         if case .pages(let n) = ask { parts.append(n == 1 ? L("1 Seite", "1 Page") : L("\(n) Seiten", "\(n) Pages")) }
         parts.append(ByteCountFormatter.string(fromByteCount: Int64(FileHeader.size(of: file)), countStyle: .file))
         if ask == .unlock { parts.append(L("mit Passwort geschützt", "password protected")) }
-        let subtitle = parts.joined(separator: " · ")
+        let subtitle = facts(parts)
         let header = FileHeader(files: [file], title: file.lastPathComponent, subtitle: subtitle)
 
         let grid = NSGridView()

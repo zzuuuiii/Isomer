@@ -43,9 +43,9 @@ The new file is saved next to the original. Nothing is ever overwritten.
 | **Images** | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, RAW, PSD, SVG, EPS and more | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, ICO, PDF |
 | **Videos** | MOV, MP4, MKV, AVI, WebM and more | MP4, MOV, MKV, WebM, GIF, or just the audio |
 | **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG and more | MP3, M4A, WAV, FLAC, AIFF, Opus, Apple Lossless, iPhone ringtone |
-| **PDF** | | smaller, single pages, chosen pages, rotated, merged, with or without a password, images, Word, e-book |
-| **Documents** | Word, Pages, ODT, RTF, HTML, text, Markdown | PDF, Word, ODT, RTF, text, HTML, EPUB, MOBI, FB2 |
-| **E-books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, text, EPUB, MOBI, FB2 |
+| **PDF** | | smaller, single pages, chosen pages, rotated, merged, with or without a password, images, Word, Markdown, e-book |
+| **Documents** | Word, Pages, ODT, RTF, HTML, text, Markdown | PDF, Word, ODT, RTF, text, HTML, Markdown, EPUB, MOBI, FB2 |
+| **E-books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, text, Markdown, EPUB, MOBI, FB2 |
 | **Spreadsheets, presentations** | Excel, Numbers, CSV, PowerPoint, Keynote | PDF, Excel, CSV, Numbers, PowerPoint, Keynote, images |
 | **Archives** | ZIP, RAR, 7z, TAR, ISO and more | unpacked, ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 |
 

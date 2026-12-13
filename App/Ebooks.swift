@@ -437,15 +437,32 @@ extension Converter {
     }
 
     /// Text from a PDF: lines of one paragraph are joined, words split at the line end are put back together
-    func reflow(_ s: NSMutableAttributedString) -> NSAttributedString {
+    /// `keepBreaks`: a line clearly shorter than a full one ends its paragraph, and a numbered line starts a new one
+    /// (for Markdown, where paragraphs and lists matter more than in an e-book)
+    func reflow(_ s: NSMutableAttributedString, keepBreaks: Bool = false) -> NSAttributedString {
         let ns = s.string as NSString
         func char(_ i: Int) -> Character { Character(UnicodeScalar(ns.character(at: i)) ?? " ") }
+        var full = Int.max
+        if keepBreaks {
+            let lengths = s.string.split(separator: "\n").map(\.count).filter { $0 > 0 }.sorted()
+            if lengths.count >= 4 { full = lengths[lengths.count * 9 / 10] }
+        }
+        func lineLength(endingAt i: Int) -> Int {
+            var j = i - 1
+            while j >= 0, ns.character(at: j) != 10 { j -= 1 }
+            return i - j - 1
+        }
+        func startsNumbered(_ i: Int) -> Bool {
+            let rest = ns.substring(with: NSRange(location: i, length: min(6, ns.length - i)))
+            return rest.range(of: "^[0-9]{1,3}[.)] ", options: .regularExpression) != nil
+        }
         var i = ns.length - 2
         while i > 0 {
             defer { i -= 1 }
             guard ns.character(at: i) == 10 else { continue }
             let before = char(i - 1), after = char(i + 1)
             guard before.isLetter || before.isNumber || ",;-\u{00AD}".contains(before), after.isLetter || after.isNumber else { continue }
+            if keepBreaks, full != .max, lineLength(endingAt: i) < full * 3 / 4 || startsNumbered(i + 1) { continue }
             // a line in another text size is a heading, not part of the paragraph
             guard (s.attribute(.font, at: i - 1, effectiveRange: nil) as? NSFont)?.pointSize
                     == (s.attribute(.font, at: i + 1, effectiveRange: nil) as? NSFont)?.pointSize else { continue }

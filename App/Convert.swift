@@ -238,11 +238,17 @@ final class Converter {
     /// With a single file its name stands above the message already: "Film.mov: Can't read it" becomes "Can't read it"
     static func withoutName(_ text: String, files: [URL]) -> String {
         guard files.count == 1, !Kinds.isFolder(files[0]) else { return text }
-        let prefix = files[0].lastPathComponent + ": "
+        // the window shows the file above the message: "„Photo.jpg“ is already …" becomes "The file is already …"
+        let name = files[0].lastPathComponent
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-            guard line.hasPrefix(prefix) else { return String(line) }
-            let rest = line.dropFirst(prefix.count)
-            return rest.prefix(1).uppercased() + rest.dropFirst()
+            for quoted in ["„\(name)“", "“\(name)”", name] {
+                if line.hasPrefix(quoted + ": ") {
+                    let rest = line.dropFirst(quoted.count + 2)
+                    return rest.prefix(1).uppercased() + rest.dropFirst()
+                }
+                if quoted != name, line.hasPrefix(quoted + " ") { return L("Die Datei", "The file") + line.dropFirst(quoted.count) }
+            }
+            return String(line)
         }
         return lines.joined(separator: "\n")
     }
@@ -336,7 +342,7 @@ final class Converter {
     }
 
     func alreadySmall(_ file: URL) -> String {
-        L("\(file.lastPathComponent) ist schon gut komprimiert.", "\(file.lastPathComponent) is already well compressed.")
+        L("„\(file.lastPathComponent)“ ist schon gut komprimiert.", "“\(file.lastPathComponent)” is already well compressed.")
     }
 
     /// Keep the result only if it is noticeably smaller than the original
@@ -666,7 +672,7 @@ final class Converter {
         // animated GIFs: Image I/O would keep only the first frame
         if ext == "gif", CGImageSourceGetCount(s) > 1 {
             if op.hasPrefix("max") || op.hasPrefix("scale") { return try animatedGIF(op, file, s) }
-            if op == "strip" { throw Note(L("\(file.lastPathComponent): GIFs enthalten keine Orts- oder Kameradaten.", "\(file.lastPathComponent): GIFs hold no location or camera data.")) }
+            if op == "strip" { throw Note(L("„\(file.lastPathComponent)“: GIFs enthalten keine Orts- oder Kameradaten.", "“\(file.lastPathComponent)”: GIFs hold no location or camera data.")) }
             if op == "webp", !salvaged.contains(where: { $0.contains(file.lastPathComponent) }) { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
         }
 
@@ -750,7 +756,7 @@ final class Converter {
             if o.hasPrefix("max") {
                 target = Int(o.dropFirst(3))!
                 label = "\(target) px"
-                if long <= target { throw Note(L("\(file.lastPathComponent) ist schon kleiner als \(target) px.", "\(file.lastPathComponent) is already smaller than \(target) px.")) }
+                if long <= target { throw Note(L("„\(file.lastPathComponent)“ ist schon kleiner als \(target) px.", "“\(file.lastPathComponent)” is already smaller than \(target) px.")) }
             } else {
                 let pct = Int(o.dropFirst(5))!
                 target = max(1, long * pct / 100)
@@ -798,7 +804,7 @@ final class Converter {
         if op.hasPrefix("max") {
             target = Int(op.dropFirst(3))!
             label = "\(target) px"
-            if long <= target { throw Note(L("\(file.lastPathComponent) ist schon kleiner als \(target) px.", "\(file.lastPathComponent) is already smaller than \(target) px.")) }
+            if long <= target { throw Note(L("„\(file.lastPathComponent)“ ist schon kleiner als \(target) px.", "“\(file.lastPathComponent)” is already smaller than \(target) px.")) }
         } else {
             let pct = Int(op.dropFirst(5))!
             target = max(1, long * pct / 100)
@@ -825,7 +831,7 @@ final class Converter {
             if fmt == "webp" { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
         }
         switch [changes, !size.isEmpty, small, strip].filter({ $0 }).count {
-        case 0: throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change."))
+        case 0: throw Note(L("„\(file.lastPathComponent)“: Es gibt nichts zu ändern.", "“\(file.lastPathComponent)”: nothing to change."))
         case 1:
             // single change: proven path (lossless where possible)
             if changes { return try image(fmt, file) }
@@ -957,7 +963,7 @@ final class Converter {
                 defer { progress = outer }
                 let before = outputs.count
                 if Kinds.kind(f) == .document { try document("pdf", f) } else { try office("pdf", f) }
-                guard outputs.count > before, let pdf = outputs.last else { throw Fail(L("\(f.lastPathComponent) ließ sich nicht in PDF umwandeln.", "Couldn’t turn \(f.lastPathComponent) into a PDF.")) }
+                guard outputs.count > before, let pdf = outputs.last else { throw Fail(L("„\(f.lastPathComponent)“ ließ sich nicht in PDF umwandeln.", "Couldn’t turn “\(f.lastPathComponent)” into a PDF.")) }
                 outputs.removeLast(outputs.count - before)
                 parts.append(pdf)
             }
@@ -1027,12 +1033,12 @@ final class Converter {
             if cancelled { return }
             try produce(dir, baseName(file), "txt") { out in try text.write(to: out, atomically: false, encoding: .utf8) }
 
-        case "docx", "epub":
+        case "docx", "epub", "md":
             let doc = try openPDF(file)
             let all = NSMutableAttributedString()
             for i in 0..<doc.pageCount {
                 if let a = doc.page(at: i)?.attributedString {
-                    if all.length > 0 { all.append(NSAttributedString(string: op == "epub" ? "\n" : "\n\u{0C}")) }
+                    if all.length > 0 { all.append(NSAttributedString(string: op == "docx" ? "\n\u{0C}" : "\n")) }
                     all.append(a)
                 }
             }
@@ -1045,6 +1051,7 @@ final class Converter {
             }
             try produce(dir, baseName(file), op) { out in
                 if op == "epub" { return try writeEPUB(reflow(all), title: baseName(file), to: out) }
+                if op == "md" { return try markdownText(reflow(all, keepBreaks: true)).write(to: out, atomically: false, encoding: .utf8) }
                 let data = try all.data(from: NSRange(location: 0, length: all.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
                 try data.write(to: out)
             }
@@ -1052,7 +1059,7 @@ final class Converter {
         case "split":
             let doc = try openPDF(file)
             let n = doc.pageCount
-            if n < 2 { throw Note(L("\(file.lastPathComponent) hat nur eine Seite.", "\(file.lastPathComponent) has only one page.")) }
+            if n < 2 { throw Note(L("„\(file.lastPathComponent)“ hat nur eine Seite.", "“\(file.lastPathComponent)” has only one page.")) }
             let target = try folder(file, L("Seiten", "Pages"))
             let digits = String(n).count
             for i in 0..<n {
@@ -1065,7 +1072,7 @@ final class Converter {
         case "halves":
             let doc = try openPDF(file)
             let n = doc.pageCount
-            if n < 2 { throw Note(L("\(file.lastPathComponent) hat nur eine Seite.", "\(file.lastPathComponent) has only one page.")) }
+            if n < 2 { throw Note(L("„\(file.lastPathComponent)“ hat nur eine Seite.", "“\(file.lastPathComponent)” has only one page.")) }
             let mid = (n + 1) / 2
             let pages = (0..<n).compactMap { doc.page(at: $0) }
             try produce(dir, baseName(file, L("Teil 1", "Part 1")), "pdf") { try save(Array(pages[0..<mid]), to: $0) }
@@ -1083,7 +1090,7 @@ final class Converter {
 
         case "lock":
             if PDFDocument(url: file)?.isEncrypted == true {
-                throw Note(L("\(file.lastPathComponent) hat schon ein Passwort.", "\(file.lastPathComponent) already has a password."))
+                throw Note(L("„\(file.lastPathComponent)“ hat schon ein Passwort.", "“\(file.lastPathComponent)” already has a password."))
             }
             let doc = try openPDF(file)
             // the same password for every file of this run
@@ -1104,7 +1111,7 @@ final class Converter {
 
         case "unlock":
             guard let probe = PDFDocument(url: file) else { throw Fail(Self.cantRead) }
-            if !probe.isEncrypted { throw Note(L("\(file.lastPathComponent) hat kein Passwort.", "\(file.lastPathComponent) has no password.")) }
+            if !probe.isEncrypted { throw Note(L("„\(file.lastPathComponent)“ hat kein Passwort.", "“\(file.lastPathComponent)” has no password.")) }
             let doc = try openPDF(file)
             try produce(dir, baseName(file, L("ohne Passwort", "unlocked")), "pdf") { out in
                 // a copy of the pages: writing the opened file again would keep the encryption
@@ -1130,8 +1137,8 @@ final class Converter {
         case "compress", "compress2":
             // Ghostscript can't read the password; the result would lose its protection anyway
             if PDFDocument(url: file)?.isEncrypted == true {
-                throw Note(L("\(file.lastPathComponent) ist geschützt. Erst das Passwort entfernen, dann verkleinern.",
-                             "\(file.lastPathComponent) is protected. Remove the password first, then make it smaller."))
+                throw Note(L("„\(file.lastPathComponent)“ ist geschützt. Erst das Passwort entfernen, dann verkleinern.",
+                             "“\(file.lastPathComponent)” is protected. Remove the password first, then make it smaller."))
             }
             let strong = op == "compress2"
             let res = strong ? "100" : "150"
@@ -1146,7 +1153,7 @@ final class Converter {
                     "-dDownsampleMonoImages=true", "-dMonoImageResolution=300",
                     "-sOutputFile=" + out.path.replacingOccurrences(of: "%", with: "%%"), file.path,   // gs reads % in the output name as a page-number format
                 ])
-                try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("\(file.lastPathComponent) ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "\(file.lastPathComponent) is already well compressed. “Make Much Smaller” may still help."))
+                try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("„\(file.lastPathComponent)“ ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "“\(file.lastPathComponent)” is already well compressed. “Make Much Smaller” may still help."))
             }
 
         default:
@@ -1398,8 +1405,24 @@ final class Converter {
             }
 
         case "gif":
-            let filter = "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
-            try produce(dir, baseName(file), "gif") { try ffmpeg(file, ["-vf", filter, "-loop", "0"], out: $0, duration: p.duration) }
+            // Longer clips get fewer and smaller frames: a GIF stores every frame in full, a minute at 720p would be hundreds of MB
+            let (fps, width) = p.duration <= 15 ? (15, 720) : p.duration <= 60 ? (12, 480) : (10, 360)
+            let scale = "fps=\(fps),scale='min(\(width),iw)':-2:flags=lanczos"
+            try produce(dir, baseName(file), "gif") { out in
+                // Two passes instead of one filter chain: in one chain ffmpeg holds every frame in memory until the colors
+                // are known, which stalled long videos with no progress. First the colors from the key frames only (quick),
+                // then the GIF with real progress.
+                let palette = out.deletingLastPathComponent().appendingPathComponent("palette.png")
+                progress(nil)
+                // short clips: a few frames per second (key frames can be seconds apart, e.g. in screen recordings)
+                let sample = p.duration > 60 ? ["-skip_frame", "nokey", "-i", file.path, "-vf", "scale='min(\(width),iw)':-2:flags=lanczos,palettegen=stats_mode=full"]
+                    : ["-i", file.path, "-vf", "fps=3,scale='min(\(width),iw)':-2:flags=lanczos,palettegen=stats_mode=full"]
+                try run("ffmpeg", ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + sample
+                        + ["-fps_mode", "passthrough", "-frames:v", "1", "-update", "1", palette.path])
+                if cancelled { return }
+                try ffmpeg(file, ["-i", palette.path, "-lavfi", "\(scale)[v];[v][1:v]paletteuse=dither=sierra2_4a", "-an", "-loop", "0"],
+                           out: out, duration: p.duration)
+            }
 
         case _ where Kinds.audioTargets.contains(op):
             if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
@@ -1490,7 +1513,7 @@ final class Converter {
         let small = o["small"] == "1", mute = o["mute"] == "1"
         let changes = container != ext
         switch [changes, !size.isEmpty, small, mute].filter({ $0 }).count {
-        case 0: throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change."))
+        case 0: throw Note(L("„\(file.lastPathComponent)“: Es gibt nichts zu ändern.", "“\(file.lastPathComponent)”: nothing to change."))
         case 1 where !(small && container == "webm"):
             if changes { return try video(container, file) }
             if !size.isEmpty { return try video(size, file) }
@@ -1565,7 +1588,7 @@ final class Converter {
             // lossless targets can't be shrunk; if the format stays, compress as with "Reduce"
             let small = o["small"] == "1" && (fmt == ext || !["wav", "flac", "aiff", "alac", "m4r"].contains(fmt))
             if !small {
-                if fmt == ext { throw Note(L("\(file.lastPathComponent): Es gibt nichts zu ändern.", "\(file.lastPathComponent): nothing to change.")) }
+                if fmt == ext { throw Note(L("„\(file.lastPathComponent)“: Es gibt nichts zu ändern.", "“\(file.lastPathComponent)”: nothing to change.")) }
                 return try audio(fmt, file)
             }
             if fmt == ext { return try audio("compress", file) }
@@ -1739,7 +1762,7 @@ final class Converter {
         }
         try unpack(file, into: work)
         let top = ((try? fm.contentsOfDirectory(atPath: work.path)) ?? []).sorted()
-        if top.isEmpty { throw Note(L("\(file.lastPathComponent) ist leer.", "\(file.lastPathComponent) is empty.")) }
+        if top.isEmpty { throw Note(L("„\(file.lastPathComponent)“ ist leer.", "“\(file.lastPathComponent)” is empty.")) }
 
         if op == "unpack" {
             // like Archive Utility: a single folder inside comes out as it is, otherwise a folder named like the archive
@@ -1758,7 +1781,7 @@ final class Converter {
             }
             return
         }
-        if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
+        if Kinds.norm(file) == op { throw Note(L("„\(file.lastPathComponent)“ ist schon in diesem Format.", "“\(file.lastPathComponent)” is already in this format.")) }
         try produce(dir, Kinds.stem(file), archiveExt(op)) { try writeArchive(top, from: work, fmt: op, to: $0) }
     }
 
@@ -1789,7 +1812,7 @@ final class Converter {
     /// Spreadsheets and presentations
     func office(_ op: String, _ file: URL) throws {
         guard let app = IWork.handling(file) else { throw Fail(Self.cantConvert) }
-        if Kinds.norm(file) == op { throw Note(L("\(file.lastPathComponent) ist schon in diesem Format.", "\(file.lastPathComponent) is already in this format.")) }
+        if Kinds.norm(file) == op { throw Note(L("„\(file.lastPathComponent)“ ist schon in diesem Format.", "“\(file.lastPathComponent)” is already in this format.")) }
         let dir = file.deletingLastPathComponent()
         if op == "jpg" || op == "png" {
             // one image per slide, in a folder
@@ -1949,7 +1972,7 @@ final class Converter {
     }
 
     func document(_ op: String, _ input: URL) throws {
-        if Kinds.norm(input) == op { throw Note(L("\(input.lastPathComponent) ist schon in diesem Format.", "\(input.lastPathComponent) is already in this format.")) }
+        if Kinds.norm(input) == op { throw Note(L("„\(input.lastPathComponent)“ ist schon in diesem Format.", "“\(input.lastPathComponent)” is already in this format.")) }
         let dir = input.deletingLastPathComponent()
         defer { cleanUpBooks() }
         // Pages: exported by Pages itself; for the other formats it goes through Word first.
@@ -1973,8 +1996,8 @@ final class Converter {
 
     /// A .pages document as HTML, read by libetonyek (for Macs without Pages)
     func pagesToHTML(_ file: URL, to out: URL) throws {
-        let unreadable = L("Isomer kann \(file.lastPathComponent) ohne Pages nicht lesen. Mit Pages (kostenlos im App Store) klappt es.",
-                           "Isomer can't read \(file.lastPathComponent) without Pages. With Pages (free on the App Store) it works.")
+        let unreadable = L("Isomer kann „\(file.lastPathComponent)“ ohne Pages nicht lesen. Mit Pages (kostenlos im App Store) klappt es.",
+                           "Isomer can't read “\(file.lastPathComponent)” without Pages. With Pages (free on the App Store) it works.")
         let tool = try Converter.tool("pages2html")
         var html = ""
         do { try run(tool, [file.path], onLine: { html += $0 + "\n" }) } catch is Fail where !cancelled { throw Fail(unreadable) }
@@ -2020,6 +2043,7 @@ final class Converter {
             case "mobi": try writeMOBI(try chapters(file, doc), title: name, to: out)
             case "fb2": try writeFB2(try chapters(file, doc), title: name, to: out)
             case "txt": try doc.string.replacingOccurrences(of: "\u{FFFC}", with: "").write(to: out, atomically: false, encoding: .utf8)
+            case "md": try markdownText(doc).write(to: out, atomically: false, encoding: .utf8)
             case "docx", "odt", "rtf", "html":
                 let t: NSAttributedString.DocumentType = ["docx": .officeOpenXML, "odt": .openDocument, "rtf": .rtf, "html": .html][op]!
                 let data = try onMain { try doc.data(from: range, documentAttributes: [.documentType: t]) }
@@ -2215,6 +2239,10 @@ final class Converter {
 
     // MARK: Markdown
 
+    /// Menlo rather than the system's fixed-width font: Word, RTF and ODT files name the font, and the system one
+    /// has no name there (Word showed Times instead)
+    static func mono(_ size: CGFloat) -> NSFont { NSFont(name: "Menlo", size: size) ?? .monospacedSystemFont(ofSize: size, weight: .regular) }
+
     /// Markdown with headings, lists, emphasis, code and quotes, laid out like a document
     func markdown(_ text: String) -> NSAttributedString {
         let size: CGFloat = 11
@@ -2258,7 +2286,7 @@ final class Converter {
                     font = fm.convert(font, toHaveTrait: .boldFontMask)
                     style.paragraphSpacingBefore = level <= 2 ? 10 : 6
                 case .codeBlock:
-                    font = .monospacedSystemFont(ofSize: size - 1, weight: .regular)
+                    font = Self.mono(size - 1)
                 case .blockQuote:
                     style.firstLineHeadIndent = 16; style.headIndent = 16
                     color = .darkGray
@@ -2277,7 +2305,7 @@ final class Converter {
             if let inline = run.inlinePresentationIntent {
                 if inline.contains(.stronglyEmphasized) { font = fm.convert(font, toHaveTrait: .boldFontMask) }
                 if inline.contains(.emphasized) { font = fm.convert(font, toHaveTrait: .italicFontMask) }
-                if inline.contains(.code) { font = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular) }
+                if inline.contains(.code) { font = Self.mono(font.pointSize - 1) }
             }
             var attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
             if let color { attrs[.foregroundColor] = color }

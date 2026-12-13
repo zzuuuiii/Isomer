@@ -43,9 +43,9 @@ Die neue Datei liegt neben dem Original. Es wird nie etwas überschrieben.
 | **Bilder** | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, RAW, PSD, SVG, EPS und weitere | JPEG, PNG, HEIC, WebP, AVIF, TIFF, GIF, ICO, PDF |
 | **Videos** | MOV, MP4, MKV, AVI, WebM und weitere | MP4, MOV, MKV, WebM, GIF oder nur der Ton |
 | **Audio** | MP3, M4A, WAV, FLAC, AIFF, OGG und weitere | MP3, M4A, WAV, FLAC, AIFF, Opus, Apple Lossless, iPhone-Klingelton |
-| **PDF** | | kleiner, einzelne Seiten, ausgewählte Seiten, gedreht, zusammengefügt, mit oder ohne Passwort, Bilder, Word, E-Book |
-| **Dokumente** | Word, Pages, ODT, RTF, HTML, Text, Markdown | PDF, Word, ODT, RTF, Text, HTML, EPUB, MOBI, FB2 |
-| **E-Books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, Text, EPUB, MOBI, FB2 |
+| **PDF** | | kleiner, einzelne Seiten, ausgewählte Seiten, gedreht, zusammengefügt, mit oder ohne Passwort, Bilder, Word, Markdown, E-Book |
+| **Dokumente** | Word, Pages, ODT, RTF, HTML, Text, Markdown | PDF, Word, ODT, RTF, Text, HTML, Markdown, EPUB, MOBI, FB2 |
+| **E-Books** | EPUB, MOBI, AZW3, FB2 | PDF, Word, Text, Markdown, EPUB, MOBI, FB2 |
 | **Tabellen, Präsentationen** | Excel, Numbers, CSV, PowerPoint, Keynote | PDF, Excel, CSV, Numbers, PowerPoint, Keynote, Bilder |
 | **Archive** | ZIP, RAR, 7z, TAR, ISO und weitere | entpackt, ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 |
 

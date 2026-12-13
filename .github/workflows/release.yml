@@ -129,8 +129,10 @@ jobs:
           # a Pages document without Pages (libetonyek); test file from LibreOffice's own tests
           curl -fsSL -o brief.pages https://raw.githubusercontent.com/LibreOffice/core/aa3d62173be3b0621f87e77f34c65e59825a1a40/writerperfect/qa/unit/data/writer/libetonyek/pass/Pages_5.pages
           "$RUN" --run doc.docx brief.pages
+          "$RUN" --run doc.md brief.docx
+          "$RUN" --run vid.gif film.mp4
           ls -la
-          for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3 brief.docx; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
+          for f in bild.webp bild.jpg bild.pdf "bild 2.jpg" film.webm ton.mp3 brief.docx brief.md film.gif; do [ -s "$f" ] || { echo "missing: $f"; exit 1; }; done
           ls | grep -q "film (480p" || { echo "missing: smaller video"; exit 1; }
           # the command line: wrapper script, JSON and a conversion
           CLI="$APP/Contents/Resources/isomer"

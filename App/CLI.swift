@@ -37,9 +37,9 @@ enum CLI {
         case .image: ["jpg", "png", "heic", "webp", "pdf", "avif", "tiff", "gif", "ico"] + (ext == "gif" ? ["mp4"] : [])
         case .video: ["mp4", "mov", "gif", "mkv", "webm"] + Kinds.audioTargets
         case .audio: Kinds.audioTargets
-        case .pdf: ["jpg", "png", "docx", "txt", "epub"]
+        case .pdf: ["jpg", "png", "docx", "txt", "md", "epub"]
         // Pages only when installed, and only for what Pages opens (as in the window)
-        case .document: ["pdf", "docx", "txt", "odt", "rtf", "html", "epub", "mobi", "fb2"]
+        case .document: ["pdf", "docx", "txt", "odt", "rtf", "html", "md", "epub", "mobi", "fb2"]
             + (Converter.IWork.pages.installed != nil && ["docx", "doc", "rtf", "txt", "text"].contains(ext) ? ["pages"] : [])
         case .sheet: ["pdf", "xlsx", "csv", "numbers"]
         case .slides: ["pdf", "pptx", "key", "jpg", "png"]

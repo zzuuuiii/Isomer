@@ -120,6 +120,7 @@ enum Kinds {
         case "heif": return "heic"
         case "aif": return "aiff"
         case "htm": return "html"
+        case "markdown": return "md"
         case "gz", "bz2", "xz":
             guard url.deletingPathExtension().pathExtension.lowercased() == "tar" else { return e }
             return ["gz": "tgz", "bz2": "tbz2", "xz": "txz"][e]!

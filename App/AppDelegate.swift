@@ -534,13 +534,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if job.inWindow {
             appWindow?.progress(progress, started: started)
         } else if progressPanel.isVisible {
-            progressPanel.update(files: job.files, progress: progress, started: started)
+            progressPanel.update(files: job.files, action: job.action, progress: progress, started: started)
         }
     }
 
-    /// Bold line in the app window while converting: file name, or "3 Files"
+    /// Bold line while converting: what happens to which file, "„Clip.mov“ wird in GIF umgewandelt"
     func windowTitle(_ job: Job) -> String {
-        fileTitle(job.files)
+        JobText.title(job.action, files: job.files)
     }
 
     @objc func cancelAll() {
@@ -565,9 +565,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if progressPanel.showsMessage { laterReports.append((text, title, isError, files, frame)); return }
         let text = Converter.withoutName(text, files: files)
         // the app window busy with its own job can't take these files now
-        let canOpen = appWindow?.page != .working
-        progressPanel.showMessage(files: files, title: title, detail: text, warning: isError, at: frame, openInApp: canOpen ? { [weak self] in
+        // From a right-click window: "Back" opens it again for these files, to pick other settings ("Make Much Smaller").
+        // Otherwise (Shortcuts) the files go to the app window, unless that is busy with its own job.
+        let back = frame != nil
+        let canOpen = back || appWindow?.page != .working
+        progressPanel.showMessage(files: files, title: title, detail: text, warning: isError, at: frame, back: back, openInApp: canOpen ? { [weak self] in
             guard let self else { return }
+            if back { return self.openDialog(files) }
             self.openWindow()
             self.appWindow?.open(files, message: (title, text, isError))
         } : nil, done: { [weak self] in

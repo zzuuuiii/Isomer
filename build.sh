@@ -12,7 +12,7 @@ APP="$B/$NAME.app"
 case "${B:A}" in /|"$HOME"|"$HOME/Library"|"${0:A:h}"|"${PWD:A}") echo "BUILD_DIR must be a separate build folder: $B" >&2; exit 1 ;; esac
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
+SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Markdown.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
          App/Progress.swift App/Password.swift App/Messages.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
 # The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
 # (what Xcode does on its own). Whole-module, so there is a single constant-values file.
