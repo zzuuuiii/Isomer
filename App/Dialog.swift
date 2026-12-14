@@ -1081,14 +1081,8 @@ final class FileHeader: NSStackView {
     private var badge: NSImageView?
     private let texts = NSStackView()
 
-    /// A title of up to two lines (a sentence with the file name in it, on the progress)
-    func allowTwoLineTitle() {
-        titleLabel.cell?.wraps = true
-        titleLabel.cell?.isScrollable = false
-        titleLabel.lineBreakMode = .byWordWrapping
-        titleLabel.maximumNumberOfLines = 2
-        titleLabel.preferredMaxLayoutWidth = 300
-    }
+    /// The title as a sentence in regular weight ("„Clip.mov“ wird in GIF umgewandelt"), as Finder's copy window sets it
+    func plainTitle() { titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize) }
 
     /// A row between the name and the gray line, e.g. the progress bar, as in Finder's copy window
     func insertRow(_ view: NSView) {

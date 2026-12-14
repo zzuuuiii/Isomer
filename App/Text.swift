@@ -36,19 +36,18 @@ enum JobText {
         "jpgs": L("Bilder", "Images"), "compat": L("JPEG und MP4", "JPEG and MP4"),
     ]
 
-    /// `width`, `lines`: room for the title; a long file name is shortened in its middle (start and extension stay,
+    /// One line, as in Finder's copy window: a long file name is shortened in its middle (start and extension stay,
     /// as Finder shortens names), the rest of the sentence stays whole
-    static func title(_ action: String, files: [URL], width: CGFloat = 300, lines: Int = 2,
-                      font: NSFont = .boldSystemFont(ofSize: NSFont.systemFontSize)) -> String {
+    static func title(_ action: String, files: [URL], width: CGFloat = 300,
+                      font: NSFont = .systemFont(ofSize: NSFont.systemFontSize)) -> String {
         let one = files.count == 1
         let make = sentence(action, one: one)
         guard one else { return make(L("\(files.count) Dateien", "\(files.count) files")) }
         let quoted = { (n: String) in L("„\(n)“", "“\(n)”") }
-        func fits(_ s: String) -> Bool {
-            let h = (s as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                                                 options: [.usesLineFragmentOrigin], attributes: [.font: font]).height
-            return h <= ceil(font.boundingRectForFont.height) * CGFloat(lines) + 1
-        }
+        // measured with a label like the one that shows it, so the cut matches what fits on screen
+        let probe = NSTextField(labelWithString: "")
+        probe.font = font
+        func fits(_ s: String) -> Bool { probe.stringValue = s; return probe.fittingSize.width <= width }
         let name = files[0].lastPathComponent
         if fits(make(quoted(name))) { return make(quoted(name)) }
         let ext = (name as NSString).pathExtension
@@ -56,13 +55,14 @@ enum JobText {
         let tail = ext.isEmpty ? "" : "." + ext
         // largest middle cut that still fits: about half the kept characters from the start, half from the end
         var keep = stem.count - 1
-        while keep > 6 {
+        while keep > 1 {
             let head = String(stem[..<((keep + 1) / 2)]), end = String(stem[(stem.count - keep / 2)...])
             let short = head + "…" + end + tail
             if fits(make(quoted(short))) { return make(quoted(short)) }
             keep -= 1
         }
-        return make(quoted(String(stem.prefix(3)) + "…" + tail))
+        // very long sentence: the label shortens the rest in its middle
+        return make(quoted("…" + tail))
     }
 
     private static func sentence(_ action: String, one: Bool) -> (String) -> String {
@@ -80,7 +80,7 @@ enum JobText {
             if fmt != "same" { target = fmt }
             else if !(o["size"] ?? "").isEmpty || o["small"] == "1" { return passive(one, "verkleinert", en: "Making", "smaller") }
             else if o["mute"] == "1" { return passive(one, "ohne Ton gespeichert", en: "Saving", "without sound") }
-            else if o["strip"] == "1" { return passive(one, "ohne Orts- und Kameradaten gespeichert", en: "Saving", "without location and camera data") }
+            else if o["strip"] == "1" { return passive(one, "ohne Ortsdaten gespeichert", en: "Removing location data from", "") }
         }
         switch (kind, op) {
         case (_, "compress"): return passive(one, "verkleinert", en: "Making", "smaller")
@@ -88,7 +88,7 @@ enum JobText {
         case ("any", "merge"), ("mix", "mergepdf"), ("pdf", "merge"):
             // the result is always one PDF; the short form fits on one line
             return { s in L("\(s) \(one ? "wird" : "werden") zusammengefügt", "Merging \(s)") }
-        case ("pdf", "split"): return passive(one, "in einzelne Seiten aufgeteilt", en: "Splitting", "into pages")
+        case ("pdf", "split"): return passive(one, "in Seiten aufgeteilt", en: "Splitting", "into pages")
         case ("pdf", "halves"): return passive(one, "in zwei Teile geteilt", en: "Splitting", "in two")
         case ("pdf", "pick"): return { s in L("Seiten aus \(s) werden gespeichert", "Saving pages from \(s)") }
         case ("pdf", "rotateR"), ("pdf", "rotateL"): return passive(one, "gedreht", en: "Rotating", "")

@@ -618,7 +618,7 @@ final class ProgressPage: NSStackView {
         row.spacing = 8
         row.alignment = .centerY
         header.insertRow(row)
-        header.allowTwoLineTitle()
+        header.plainTitle()
 
         setViews([header], in: .top)
         orientation = .vertical
