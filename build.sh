@@ -14,10 +14,13 @@ rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Markdown.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
          App/Progress.swift App/Password.swift App/Messages.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
+# Siri tools need the macOS 27.3 SDK; with an older one the app is built without them and works the same
+autoload -U is-at-least
+NEWSDK=(); is-at-least 27.3 "$(xcrun --sdk macosx --show-sdk-version)" && NEWSDK=(-D SDK_27_3)
 # The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
 # (what Xcode does on its own). Whole-module, so there is a single constant-values file.
-echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery"]' > "$B/protocols.json"
-swiftc -O -wmo -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer "${SOURCES[@]}" -o "$APP/Contents/MacOS/$NAME" \
+echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery","ToolIntent"]' > "$B/protocols.json"
+swiftc -O -wmo -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer "${NEWSDK[@]}" "${SOURCES[@]}" -o "$APP/Contents/MacOS/$NAME" \
   -emit-const-values-path "$B/$NAME.swiftconstvalues" -Xfrontend -const-gather-protocols-file -Xfrontend "$B/protocols.json"
 printf '%s\n' "${SOURCES[@]:a}" > "$B/sources.txt"
 echo "$B/$NAME.swiftconstvalues" > "$B/constvalues.txt"

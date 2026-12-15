@@ -76,7 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let self, self.gotJob || self.appWindow == nil else { return }
             if self.dialogs.isEmpty, self.pending == 0, !self.busy, self.queue.isEmpty, self.appWindow == nil, IntentRunner.active == 0 { self.finish() }
         }
-        if !managedByLattice { Updater.checkIfDue() }
+        Updater.checkIfDue()
         // Double-click: window right away. Launched for the service or for files: they arrive in a moment;
         // if nothing comes, the window appears anyway.
         let plainLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? false
@@ -93,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationWillTerminate(_ notification: Notification) {
         converter.shutdown()
         // a waiting update only if updates are switched on, or the user just chose "Restart Now"
-        if !cli, !managedByLattice, Settings.checkUpdates || Updater.relaunchAfterQuit { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
+        if !cli, Settings.checkUpdates || Updater.relaunchAfterQuit { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
         try? FileManager.default.removeItem(at: Incoming.folder)
     }
 
@@ -229,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         appWindow?.show()
-        if !managedByLattice { Updater.checkIfDue() }
+        Updater.checkIfDue()
     }
 
     @objc func openDocument(_ sender: Any?) {
@@ -277,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             mine(L("Letzte Auswahl merken", "Remember Last Choice"), #selector(toggleSetting(_:)), tag: 2),
             mine(L("Speicherort jedes Mal fragen", "Ask Where to Save"), #selector(toggleSetting(_:)), tag: 3),
             mine(L("Originale in den Papierkorb legen", "Move Originals to Trash"), #selector(toggleSetting(_:)), tag: 6),
-            managedByLattice ? nil : mine(L("Updates automatisch installieren", "Install Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
+            mine(L("Updates automatisch installieren", "Install Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
             mine(L("Kurzbefehl im Finder ändern …", "Change Finder Shortcut…"), #selector(openShortcutSettings(_:))),
             .separator(), services, .separator(),
             item(L("Isomer ausblenden", "Hide Isomer"), #selector(NSApplication.hide(_:)), "h"),
@@ -312,7 +312,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// "About Isomer": the version in the app window, and right away whether there is a newer one
     @objc func showAbout(_ sender: Any?) {
-        if managedByLattice { return presentUpdate(.managed) }
         Updater.check(manual: true)
     }
 
@@ -328,9 +327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let name = "Isomer \(v)"
         let page: NoticePage
         switch notice {
-        case .managed:
-            page = NoticePage(title: name, subtitle: L("Updates kommen über Lattice.", "Lattice installs the updates."),
-                              choices: [.init(title: "OK", isDefault: true, action: back)])
         case .checking:
             page = NoticePage(title: name, subtitle: L("Nach Updates suchen …", "Checking for updates…"), busy: true,
                               choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])

@@ -497,7 +497,7 @@ enum Incoming {
     }
 }
 
-/// Tells the empty page while droppable files are over the window (the logo turns blue, no frame around the window)
+/// Tells the empty page while droppable files are over the window (the logo grows a little, no frame around the window)
 final class Highlight: NSView {
     var changed: (Bool) -> Void = { _ in }
     var isOn = false { didSet { if isOn != oldValue { changed(isOn) } } }
@@ -516,21 +516,24 @@ final class DropModel: ObservableObject {
 private struct EmptyState: View {
     @ObservedObject var model: DropModel
     let choose: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let on = model.targeted
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
-                ZStack {
-                    Logo().foregroundStyle(Logo.gray).opacity(on ? 0 : 1)
-                    Logo().foregroundStyle(Color.accentColor).opacity(on ? 1 : 0)
-                }
-                .frame(width: 48, height: 48)
+                // a document icon of the same 48 pt is only about 31 × 42 pt with its transparent edge:
+                // drawn smaller, the logo looks as big as the file that later takes its place
+                Logo()
+                    .frame(width: 38, height: 38)
+                    .frame(width: 48, height: 48)
+                    // files over the window: the logo grows a little, as a target does when something is dragged onto it
+                    .scaleEffect(on ? 1.12 : 1)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L("Dateien zum Umwandeln hier ablegen", "Drop Files Here to Convert"))
+                    Text(L("Dateien hier ablegen", "Drop Files Here"))
                         .font(.system(size: NSFont.systemFontSize, weight: .bold))
-                    Text(L("Bilder, Videos, Audio, Dokumente, Archive und Ordner", "Images, videos, audio, documents, archives and folders"))
+                    Text(L("Oder irgendwo ins Fenster klicken", "Or click anywhere in the window"))
                         .font(.system(size: NSFont.smallSystemFontSize))
                         .foregroundStyle(.secondary)
                 }
@@ -541,6 +544,7 @@ private struct EmptyState: View {
                 Spacer()
                 Button(action: choose) { Text(L("Öffnen", "Open")).frame(minWidth: 68) }
                     .controlSize(.regular)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -549,18 +553,28 @@ private struct EmptyState: View {
         // a click anywhere in the empty window chooses files, like the "Open" button
         .contentShape(Rectangle())
         .onTapGesture(perform: choose)
-        .animation(.easeOut(duration: 0.15), value: on)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.25, bounce: 0.3), value: on)
     }
 }
 
-/// The app icon's motif (pixel columns and half circle), flat in the current foreground style
+/// The app icon's motif (pixel columns and half circle), flat, in the icon's blues
 private struct Logo: View {
-    /// top-to-bottom shading without color for the idle window; while files are dragged over it, the accent color
-    static let gray = LinearGradient(colors: [Color.primary.opacity(0.34), Color.primary.opacity(0.2)], startPoint: .top, endPoint: .bottom)
-    var body: some View { LogoShape().accessibilityHidden(true) }
+    private static let cells = LinearGradient(colors: [Color(red: 0.70, green: 0.83, blue: 1), Color(red: 0.35, green: 0.61, blue: 0.96),
+                                                       Color(red: 0.15, green: 0.27, blue: 0.77)], startPoint: .top, endPoint: .bottom)
+    private static let half = LinearGradient(colors: [Color(red: 0.53, green: 0.74, blue: 0.97), Color(red: 0.25, green: 0.44, blue: 0.86)],
+                                             startPoint: .top, endPoint: .bottom)
+    var body: some View {
+        ZStack {
+            LogoShape(part: .cells).fill(Self.cells)
+            LogoShape(part: .half).fill(Self.half)
+        }
+        .accessibilityHidden(true)
+    }
 }
 
 private struct LogoShape: Shape {
+    enum Part { case cells, half }
+    let part: Part
     /// rows used by each of the three columns
     private static let columns = [1...4, 0...5, 0...5]
 
@@ -569,15 +583,19 @@ private struct LogoShape: Shape {
         let box = CGRect(x: 130, y: 125, width: 780, height: 775)
         let k = min(rect.width / box.width, rect.height / box.height)
         var p = Path()
-        for (c, rows) in Self.columns.enumerated() {
-            for r in rows {
-                let cell = CGRect(x: 139.6 + 126.65 * Double(c), y: 139.6 + 126.65 * Double(r), width: 111.5, height: 111.5)
-                p.addRoundedRect(in: cell, cornerSize: CGSize(width: 25.3, height: 25.3), style: .continuous)
+        switch part {
+        case .cells:
+            for (c, rows) in Self.columns.enumerated() {
+                for r in rows {
+                    let cell = CGRect(x: 139.6 + 126.65 * Double(c), y: 139.6 + 126.65 * Double(r), width: 111.5, height: 111.5)
+                    p.addRoundedRect(in: cell, cornerSize: CGSize(width: 25.3, height: 25.3), style: .continuous)
+                }
             }
+        case .half:
+            p.move(to: CGPoint(x: 519.6, y: 132))
+            p.addArc(center: CGPoint(x: 519.6, y: 512), radius: 380, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
+            p.closeSubpath()
         }
-        p.move(to: CGPoint(x: 519.6, y: 132))
-        p.addArc(center: CGPoint(x: 519.6, y: 512), radius: 380, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
-        p.closeSubpath()
         let t = CGAffineTransform(translationX: rect.minX + (rect.width - box.width * k) / 2 - box.minX * k,
                                   y: rect.minY + (rect.height - box.height * k) / 2 - box.minY * k).scaledBy(x: k, y: k)
         return p.applying(t)

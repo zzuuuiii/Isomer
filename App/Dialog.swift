@@ -131,7 +131,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
 
     /// common formats first, rare ones after a line
     static let audioTargets = [("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("-", ""), ("flac", "FLAC"), ("aiff", "AIFF"), ("opus", "Opus"),
-                               ("alac", "Apple Lossless"), ("m4r", L("iPhone-Klingelton", "iPhone Ringtone"))]
+                               ("alac", "Apple Lossless"), ("m4r", L("iPhone-Klingelton (M4R)", "iPhone Ringtone (M4R)"))]
     static let packTargets = [("pack:zip", "ZIP"), ("pack:7z", "7z"), ("pack:tgz", "TAR.GZ")]
 
     private func build() {
@@ -201,8 +201,8 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                                             ("split", L("Seiten einzeln speichern", "Save Pages Separately")), ("pick", L("Seiten auswählen", "Choose Pages"))]
             if multi { list.append(("merge", L("Zusammenfügen", "Merge"))) }
             list += [("-", ""), ("rotateR", L("Nach rechts drehen", "Rotate Right")), ("rotateL", L("Nach links drehen", "Rotate Left")),
-                     ("-", ""), ("jpg", L("In Bilder umwandeln", "Convert to Images")), ("docx", L("In Word umwandeln", "Convert to Word")),
-                     ("md", L("In Markdown umwandeln", "Convert to Markdown")), ("epub", L("In E-Book umwandeln", "Convert to E-Book")), ("-", "")]
+                     ("-", ""), ("#", L("Umwandeln in", "Convert To")), ("jpg", L("JPEG-Bilder", "JPEG Images")), ("docx", "Word"),
+                     ("md", "Markdown"), ("epub", L("E-Book (EPUB)", "E-Book (EPUB)")), ("-", "")]
             // protected PDFs can lose their password, the others get one
             // the first PDFs are enough: opening thousands would hold up the window
             let locked = contents.prefix(50).map { PDFDocument(url: $0)?.isEncrypted == true }
@@ -240,10 +240,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
             _ = row("Format:", main)
 
         case .archive:
-            main = popup([("unpack", L("Entpacken", "Unpack")), ("-", "")] + targets([("zip", L("In ZIP umwandeln", "Convert to ZIP")),
-                          ("7z", L("In 7z umwandeln", "Convert to 7z")), ("tgz", L("In TAR.GZ umwandeln", "Convert to TAR.GZ")), ("-", ""),
-                          ("tar", L("In TAR umwandeln", "Convert to TAR")), ("txz", L("In TAR.XZ umwandeln", "Convert to TAR.XZ")),
-                          ("tbz2", L("In TAR.BZ2 umwandeln", "Convert to TAR.BZ2"))]), fallback: "unpack")
+            main = popup([("unpack", L("Entpacken", "Unpack")), ("-", ""), ("#", L("Umwandeln in", "Convert To"))]
+                         + targets([("zip", "ZIP"), ("7z", "7z"), ("tgz", "TAR.GZ"), ("tar", "TAR"), ("txz", "TAR.XZ"), ("tbz2", "TAR.BZ2")]),
+                         fallback: "unpack")
             _ = row(L("Aktion:", "Action:"), main)
 
         case .pack:
@@ -477,13 +476,28 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         resize()
     }
 
+    /// The button names what happens, instead of always "Convert".
+    private func buttonTitle(_ m: String) -> String {
+        if m.hasPrefix("pack:") { return L("Packen", "Archive") }
+        switch (mode, m) {
+        case (_, "unpack"): return L("Entpacken", "Unpack")
+        case (.pdf, "lock"): return L("Schützen", "Protect")
+        case (.pdf, "unlock"): return L("Entfernen", "Remove")
+        case (_, "compress"), (_, "compress2"): return L("Verkleinern", "Make Smaller")
+        case (.pdf, "rotateR"), (.pdf, "rotateL"): return L("Drehen", "Rotate")
+        case (.pdf, "split"), (.pdf, "pick"): return L("Speichern", "Save")
+        case (_, "merge"): return L("Zusammenfügen", "Merge")
+        // same format: only smaller or without location data / sound
+        case (.image, _) where m == single, (.video, _) where m == single:
+            return id(size).isEmpty ? L("Speichern", "Save") : L("Verkleinern", "Make Smaller")
+        default: return L("Umwandeln", "Convert")
+        }
+    }
+
     private func update() {
         let m = id(main)
-        // the button says what happens
-        // "…": the password comes next (right-click; the app window asks during the job)
-        ok.title = m.hasPrefix("pack:") ? L("Packen", "Archive") : m == "unpack" ? L("Entpacken", "Unpack")
-            : mode == .pdf && m == "lock" && !adopted ? L("Schützen …", "Protect…")
-            : mode == .pdf && m == "unlock" && !adopted ? L("Entfernen …", "Remove…") : L("Umwandeln", "Convert")
+        // after the sizes below are set: the button depends on them
+        defer { ok.title = buttonTitle(m) }
         if m.hasPrefix("pack:") || mode == .pack {
             for c in [size as NSControl?, strip, mute] { c?.isEnabled = false }
             if pagesRow?.isHidden == false { pagesRow?.isHidden = true; resize() }

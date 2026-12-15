@@ -29,11 +29,11 @@ enum JobText {
     static let formatNames: [String: String] = [
         "jpg": "JPEG", "png": "PNG", "heic": "HEIC", "webp": "WebP", "avif": "AVIF", "tiff": "TIFF", "gif": "GIF", "ico": "ICO",
         "pdf": "PDF", "mp4": "MP4", "mov": "MOV", "mkv": "MKV", "webm": "WebM", "mp3": "MP3", "m4a": "M4A", "wav": "WAV",
-        "flac": "FLAC", "aiff": "AIFF", "opus": "Opus", "alac": "Apple Lossless", "m4r": L("iPhone-Klingelton", "iPhone Ringtone"),
+        "flac": "FLAC", "aiff": "AIFF", "opus": "Opus", "alac": "Apple Lossless", "m4r": L("iPhone-Klingelton (M4R)", "iPhone Ringtone (M4R)"),
         "docx": "Word", "txt": "Text", "odt": "OpenDocument", "rtf": "RTF", "html": "HTML", "md": "Markdown", "epub": "EPUB",
         "mobi": "MOBI", "fb2": "FB2", "pages": "Pages", "xlsx": "Excel", "csv": "CSV", "numbers": "Numbers", "pptx": "PowerPoint",
         "key": "Keynote", "zip": "ZIP", "7z": "7z", "tgz": "TAR.GZ", "tar": "TAR", "txz": "TAR.XZ", "tbz2": "TAR.BZ2",
-        "jpgs": L("Bilder", "Images"), "compat": L("JPEG und MP4", "JPEG and MP4"),
+        "jpgs": L("JPEG-Bilder", "JPEG Images"), "pngs": L("PNG-Bilder", "PNG Images"), "compat": L("JPEG und MP4", "JPEG and MP4"),
     ]
 
     /// One line, as in Finder's copy window: a long file name is shortened in its middle (start and extension stay,
@@ -94,7 +94,8 @@ enum JobText {
         case ("pdf", "rotateR"), ("pdf", "rotateL"): return passive(one, "gedreht", en: "Rotating", "")
         case ("pdf", "lock"): return passive(one, "mit Passwort geschützt", en: "Protecting", "with a password")
         case ("pdf", "unlock"): return passive(one, "entsperrt", en: "Unlocking", "")
-        case ("pdf", "jpg"), ("pdf", "png"): target = "jpgs"
+        case ("pdf", "jpg"): target = "jpgs"
+        case ("pdf", "png"): target = "pngs"
         case ("arc", "unpack"): return passive(one, "entpackt", en: "Unpacking", "")
         case ("arc", let p) where p.hasPrefix("pack"):
             let fmt = formatNames[String(rawOp.split(separator: ":").last ?? "")] ?? "ZIP"

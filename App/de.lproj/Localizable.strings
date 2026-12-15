@@ -31,3 +31,9 @@
 "Remove PDF Password" = "PDF-Passwort entfernen";
 "Saves a copy of the protected PDF that opens without a password." = "Sichert eine Kopie der geschützten PDF, die sich ohne Passwort öffnen lässt.";
 "Remove the password ${password} from ${files}" = "Passwort ${password} von ${files} entfernen";
+"The images, videos, audio files, PDFs or documents to convert" = "Die Bilder, Videos, Audiodateien, PDFs oder Dokumente, die umgewandelt werden";
+"The format the new files get" = "Das Format der neuen Dateien";
+"The images, videos, audio files or PDFs to make smaller" = "Die Bilder, Videos, Audiodateien oder PDFs, die kleiner werden sollen";
+"The images, PDFs or documents to put into one PDF" = "Die Bilder, PDFs oder Dokumente, die zu einem PDF zusammengefügt werden";
+"The files and folders to pack" = "Die Dateien und Ordner, die gepackt werden";
+"The archive format: ZIP, 7z or TAR.GZ" = "Das Archivformat: ZIP, 7z oder TAR.GZ";

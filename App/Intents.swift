@@ -28,10 +28,10 @@ struct ConvertFilesIntent: AppIntent {
     static let title: LocalizedStringResource = "Convert Files"
     static let description = IntentDescription("Converts images, videos, audio, PDFs and documents into another format. The new files are saved next to the originals.")
 
-    @Parameter(title: "Files", supportedContentTypes: [.item])
+    @Parameter(title: "Files", description: "The images, videos, audio files, PDFs or documents to convert", supportedContentTypes: [.item])
     var files: [IntentFile]
 
-    @Parameter(title: "Format", default: .jpg)
+    @Parameter(title: "Format", description: "The format the new files get", default: .jpg)
     var format: TargetFormat
 
     static var parameterSummary: some ParameterSummary {
@@ -56,7 +56,7 @@ struct MakeSmallerIntent: AppIntent {
     static let title: LocalizedStringResource = "Make Files Smaller"
     static let description = IntentDescription("Makes images, videos, audio and PDFs smaller while keeping their format.")
 
-    @Parameter(title: "Files", supportedContentTypes: [.item])
+    @Parameter(title: "Files", description: "The images, videos, audio files or PDFs to make smaller", supportedContentTypes: [.item])
     var files: [IntentFile]
 
     static var parameterSummary: some ParameterSummary {
@@ -84,7 +84,7 @@ struct CombinePDFIntent: AppIntent {
     static let title: LocalizedStringResource = "Combine into One PDF"
     static let description = IntentDescription("Puts images, PDFs and documents together into one PDF, in the order of their names.")
 
-    @Parameter(title: "Files", supportedContentTypes: [.item])
+    @Parameter(title: "Files", description: "The images, PDFs or documents to put into one PDF", supportedContentTypes: [.item])
     var files: [IntentFile]
 
     static var parameterSummary: some ParameterSummary {
@@ -109,10 +109,10 @@ struct PackFilesIntent: AppIntent {
     static let title: LocalizedStringResource = "Pack into Archive"
     static let description = IntentDescription("Packs files and folders into one archive.")
 
-    @Parameter(title: "Files", supportedContentTypes: [.item])
+    @Parameter(title: "Files", description: "The files and folders to pack", supportedContentTypes: [.item])
     var files: [IntentFile]
 
-    @Parameter(title: "Archive", default: .zip)
+    @Parameter(title: "Archive", description: "The archive format: ZIP, 7z or TAR.GZ", default: .zip)
     var format: ArchiveFormat
 
     static var parameterSummary: some ParameterSummary {
@@ -286,3 +286,13 @@ enum IntentRunner {
     /// (one table for Shortcuts and the command line)
     static func convert(_ kind: FileKind, _ ext: String, to t: String) -> String? { CLI.convertAction(kind, ext, t) }
 }
+
+#if SDK_27_3
+// Siri AI (macOS 27.3 and later) may use these as tools when asked in its own words, e.g. "make these videos smaller".
+// Apple only lets Siri use them in development builds for now; elsewhere they stay normal Shortcuts actions.
+// The PDF password actions are left out: a password shouldn't go through Siri.
+@available(macOS 27.3, *) extension ConvertFilesIntent: ToolIntent {}
+@available(macOS 27.3, *) extension MakeSmallerIntent: ToolIntent {}
+@available(macOS 27.3, *) extension CombinePDFIntent: ToolIntent {}
+@available(macOS 27.3, *) extension PackFilesIntent: ToolIntent {}
+#endif

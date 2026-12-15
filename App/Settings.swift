@@ -1,9 +1,6 @@
 import Cocoa
 import CryptoKit
 
-/// Installed by Lattice: Lattice installs the updates
-let managedByLattice = Bundle.main.bundlePath.contains("/Lattice/Apps.noindex/")
-
 enum Settings {
     private static let d = UserDefaults.standard
     private static func flag(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
@@ -111,7 +108,7 @@ enum Updater {
     }
 
     /// What to show in the app window; set by the app
-    enum Notice { case managed, checking, downloading(String), upToDate, failed(String, String), ready(String), manual(String, URL?, skippable: Bool) }
+    enum Notice { case checking, downloading(String), upToDate, failed(String, String), ready(String), manual(String, URL?, skippable: Bool) }
     static var present: (Notice) -> Void = { _ in }
 
     static func check(manual: Bool) {
