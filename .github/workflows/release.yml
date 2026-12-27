@@ -4,6 +4,7 @@
 # - By hand (Actions > Release > Run workflow): builds the version in Resources/Info.plist; publishes if "publish" is ticked.
 #   With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch (e.g. beta), which
 #   the app only offers to people already running a beta. Final releases stay "latest".
+# By hand it is started like in the other apps: ./release.sh notes.md. There is no key: Isomer is signed ad hoc.
 # Runs on macOS 15, so the bundled converters work on macOS 15 and later.
 name: Release
 
