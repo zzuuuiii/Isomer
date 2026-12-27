@@ -35,39 +35,96 @@ final class Converter {
     private(set) var converted: [URL] = []
     /// Damaged media files of which only a part could be read, as notes for the end
     private var salvaged: [String] = []
+    /// Originals whose result leaves something out on purpose (only the sound of a video, only the text of a PDF):
+    /// they never go to the Trash
+    private var leavesOut: Set<URL> = []
+    /// Set on the converters that handle one picture each while several run at once
+    private weak var parent: Converter?
+    private var workers: [Converter] = []
+    /// Set by `shutdown`: the process is about to end
+    private var quitting = false
+    /// A worker's finished result, still in its hidden folder: it gets its name when it is its turn
+    private var held: (tmp: URL, dir: URL, name: String, ext: String)?
+
+    /// What a file looked like when the job began, for a folder everything in it
+    private struct Stamp: Equatable { var id: UInt64 = 0, size: Int64 = 0, seconds = 0, nanoseconds = 0 }
+    private var stamps: [URL: [String: Stamp]] = [:]
+    /// Originals may go to the Trash afterwards: note what they look like now
+    var watchOriginals = false
+
+    private static func stamp(_ url: URL) -> [String: Stamp] {
+        func look(_ path: String) -> (Stamp, folder: Bool)? {
+            var s = stat()
+            guard lstat(path, &s) == 0 else { return nil }
+            // the date of a folder says little about what is in it, and Finder changes it just by looking
+            if s.st_mode & S_IFMT == S_IFDIR { return (Stamp(id: s.st_ino), true) }
+            return (Stamp(id: s.st_ino, size: s.st_size, seconds: s.st_mtimespec.tv_sec, nanoseconds: s.st_mtimespec.tv_nsec), false)
+        }
+        guard let (own, folder) = look(url.path) else { return [:] }
+        var all = ["": own]
+        guard folder, let inside = FileManager.default.enumerator(atPath: url.path) else { return all }
+        for case let name as String in inside where (name as NSString).lastPathComponent != ".DS_Store" {
+            all[name] = look(url.path + "/" + name)?.0
+        }
+        return all
+    }
+
+    /// The originals that are completely in the result and that nobody has changed or replaced since the job began
+    func untouched() -> [URL] {
+        converted.filter { url in
+            guard !outputs.contains(url), let before = stamps[url], !before.isEmpty else { return false }
+            return before == Self.stamp(url)
+        }
+    }
 
     func cancel() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         cancelled = true
         if let p = process, p.isRunning { p.terminate() }
+        let others = workers
+        lock.unlock()
+        others.forEach { $0.cancel() }
     }
 
     /// Hidden folders of running conversions, so quitting the app can clean them up
     private var workFolders: Set<URL> = []
+    private var swept: [URL: Date] = [:]
 
     /// App is quitting: stop the helper program (it would otherwise keep running on its own) and remove unfinished files
     func shutdown() {
         lock.lock()
         cancelled = true
-        let p = process
+        quitting = true
+        let all = [self] + workers
         let folders = workFolders
         lock.unlock()
-        if let p, p.isRunning {
-            p.terminate()
-            let deadline = Date().addingTimeInterval(2)
-            while p.isRunning && Date() < deadline { usleep(20_000) }
-            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        let running = all.compactMap { c -> Process? in
+            c.lock.lock(); defer { c.lock.unlock() }
+            c.cancelled = true
+            return c.process.flatMap { $0.isRunning ? $0 : nil }
         }
+        running.forEach { $0.terminate() }
+        let deadline = Date().addingTimeInterval(2)
+        while running.contains(where: \.isRunning) && Date() < deadline { usleep(20_000) }
+        for p in running where p.isRunning { kill(p.processIdentifier, SIGKILL) }
         for f in folders { try? fm.removeItem(at: f) }
     }
 
     // MARK: Entry point
 
     func perform(_ action: String, _ input: [URL], to dir: URL? = nil) throws {
-        cancelled = false
-        needsPassword = false
         outputs = []
+        // after `shutdown` nothing may start anymore, not even the next group of a Shortcuts action
+        lock.lock()
+        let ending = quitting
+        if !ending { cancelled = false }
+        lock.unlock()
+        if ending { return }
+        needsPassword = false
         converted = []
+        leavesOut = []
+        salvaged = []
+        stamps = [:]
         password = nil
         outputDir = dir
         madeFolders = []
@@ -78,6 +135,7 @@ final class Converter {
 
         // packing works on the selection itself, folders included
         if group == "arc", op.hasPrefix("pack:") {
+            if watchOriginals { for u in sorted { stamps[u] = Self.stamp(u) } }
             try pack(sorted, String(op.dropFirst(5)))
             if !outputs.isEmpty { converted = sorted }
             return
@@ -112,6 +170,7 @@ final class Converter {
             }
         }
         if files.isEmpty { throw Note(L("Im Ordner ist nichts zum Umwandeln.", "There is nothing to convert in the folder.")) }
+        if watchOriginals { for f in files { stamps[f.file] = Self.stamp(f.file) } }
         let userDir = dir
         var resultRoots: [URL: URL] = [:]
         func resultRoot(_ folder: URL) throws -> URL {
@@ -131,6 +190,7 @@ final class Converter {
                 try mergePDF(all)
             }
             if !outputs.isEmpty { converted = all }
+            if !cancelled, !salvaged.isEmpty { throw Note(salvaged.joined(separator: "\n")) }
             return
         }
 
@@ -143,49 +203,33 @@ final class Converter {
             } else {
                 try mergeMixed(pages, dir: userDir)
             }
+            if !cancelled, !salvaged.isEmpty { throw Note(salvaged.joined(separator: "\n")) }
             return
         }
 
         var problems: [(file: String, reason: String)] = []
         var notes: [String] = tooMany
         var small: [String] = []   // "already well compressed", one line for many
-        for (i, (file, folder)) in files.enumerated() {
-            if cancelled { return }
-            let base = Double(i) / Double(files.count)
-            let share = 1 / Double(files.count)
-            let outer = progress
-            progress = { p in outer(p.map { base + $0 * share }) }
-            defer { progress = outer }
-            outer(files.count > 1 ? base : nil)
+
+        /// Where the results of this file go
+        func place(_ file: URL, _ folder: URL?) throws {
+            guard let folder else { outputDir = userDir; return }
+            // same subfolder inside the result folder
+            let root = try resultRoot(folder)
+            // both resolved: /tmp and /var are links to /private/..., the listing gives the resolved path
+            let sub = file.deletingLastPathComponent().resolvingSymlinksInPath().path
+                .dropFirst(folder.resolvingSymlinksInPath().path.count).drop { $0 == "/" }
+            let target = sub.isEmpty ? root : root.appendingPathComponent(String(sub), isDirectory: true)
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            madeFolders.insert(target.standardizedFileURL)
+            outputDir = target
+        }
+        /// Runs one file's work and collects what it has to say
+        func collect(_ file: URL, _ work: () throws -> [String]) {
             let before = outputs.count
-            defer { if outputs.count > before { converted.append(file) } }
-            salvaged = []
+            defer { if outputs.count > before, !leavesOut.contains(file) { converted.append(file) } }
             do {
-                if let folder {
-                    // same subfolder inside the result folder
-                    let root = try resultRoot(folder)
-                    // both resolved: /tmp and /var are links to /private/..., the listing gives the resolved path
-                    let sub = file.deletingLastPathComponent().resolvingSymlinksInPath().path
-                        .dropFirst(folder.resolvingSymlinksInPath().path.count).drop { $0 == "/" }
-                    let target = sub.isEmpty ? root : root.appendingPathComponent(String(sub), isDirectory: true)
-                    try fm.createDirectory(at: target, withIntermediateDirectories: true)
-                    madeFolders.insert(target.standardizedFileURL)
-                    outputDir = target
-                } else {
-                    outputDir = userDir
-                }
-                switch group {
-                case "img": try image(op, file)
-                case "vid": try video(op, file)
-                case "aud": try audio(op, file)
-                case "pdf": try pdf(op, file)
-                case "doc": try document(op, file)
-                case "app": try office(op, file)
-                case "arc": try archive(op, file)
-                case "mix": try mixed(op, file)
-                default: throw Fail(L("Unbekannte Aktion \(action)", "Unknown action \(action)"))
-                }
-                notes += salvaged
+                notes += try work()
             } catch let n as Note {
                 if n.text.hasPrefix(alreadySmall(file)) { small.append(n.text) } else { notes.append(n.text) }
             } catch {
@@ -193,12 +237,160 @@ final class Converter {
                 problems.append((file.lastPathComponent, Self.readable(error)))
             }
         }
+
+        // Pictures are converted several at a time, everything else one after the other. Results get their names and
+        // messages are collected strictly in the order of the files, as if they had run one by one.
+        let atOnce = max(1, min(ProcessInfo.processInfo.activeProcessorCount - 2, 6))
+        let memory = Int(clamping: ProcessInfo.processInfo.physicalMemory / 8)
+        let state = NSCondition()   // guards the six below
+        var stopped = false         // nobody waits for the pictures still being converted
+        var ready: [Int: (worker: Converter, result: Result<[String], Error>)] = [:]
+        var running = 0, used = 0, finished = 0
+        var next = 0, done = 0      // next file to start, next file to take the result of
+        let report = progress
+        defer {
+            // Stopped: pictures that are already finished are kept, as the progress has counted them. The ones still
+            // being converted can't be interrupted; after "Stop" they are not waited for and remove their own files.
+            // When quitting they are, so nothing stays behind if the process ends right after.
+            state.lock()
+            while quitting && running > 0 { state.wait() }
+            stopped = true
+            let left = ready.sorted { $0.key < $1.key }
+            ready = [:]
+            state.unlock()
+            for (index, r) in left {
+                if case .success(let said) = r.result { collect(files[index].file) { try take(r.worker); return said } }
+                r.worker.discard()
+            }
+            // Hidden folders of the pictures not waited for: gone now, so an empty result folder can go too
+            lock.lock()
+            let unfinished = cancelled ? workFolders : []
+            workers = []
+            lock.unlock()
+            unfinished.forEach { try? fm.removeItem(at: $0) }
+        }
+        var need: (index: Int, bytes: Int?) = (-1, nil)
+        while done < files.count {
+            if cancelled { return }
+            state.lock(); let seen = finished; state.unlock()
+            while next < files.count, files.count > 1, !cancelled {
+                let (file, folder) = files[next]
+                if need.index != next { need = (next, memoryNeeded(group, op, file)) }
+                state.lock()
+                let fits = need.bytes.map { running < atOnce && (running == 0 || used + $0 <= memory) } ?? false
+                state.unlock()
+                guard fits, let bytes = need.bytes else { break }
+                let index = next
+                next += 1
+                let worker = Converter()
+                worker.parent = self
+                let placed = Result { try place(file, folder) }
+                worker.outputDir = outputDir
+                worker.madeFolders = madeFolders
+                lock.lock(); workers.append(worker); worker.cancelled = cancelled; lock.unlock()
+                state.lock()
+                if running == 0 { report(Double(finished) / Double(files.count)) }
+                running += 1; used += bytes
+                state.unlock()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = autoreleasepool {
+                        Result { try placed.get(); try worker.convert(group, op, file, action: action); return worker.salvaged }
+                    }
+                    state.lock()
+                    defer { state.unlock() }
+                    if stopped { return worker.discard() }
+                    ready[index] = (worker, result)
+                    running -= 1; used -= bytes; finished += 1
+                    if finished < files.count, !worker.cancelled { report(Double(finished) / Double(files.count)) }
+                    state.broadcast()
+                }
+            }
+            if done == next {
+                if cancelled { return }
+                // nothing else is running: this file gets the whole Mac and reports its own progress
+                let (file, folder) = files[done]
+                let base = Double(done) / Double(files.count)
+                let share = 1 / Double(files.count)
+                progress = { p in report(p.map { base + $0 * share }) }
+                defer { progress = report }
+                report(files.count > 1 ? base : nil)
+                salvaged = []
+                collect(file) {
+                    try place(file, folder)
+                    try convert(group, op, file, action: action)
+                    return salvaged
+                }
+                state.lock(); finished += 1; state.unlock()
+                done += 1
+                next += 1
+                continue
+            }
+            state.lock()
+            // woken now and then to notice "Stop" while a long picture is still being converted
+            while ready[done] == nil && finished == seen && !cancelled { state.wait(until: Date(timeIntervalSinceNow: 0.05)) }
+            if cancelled { state.unlock(); return }
+            let r = ready.removeValue(forKey: done)
+            state.unlock()
+            guard let r else { continue }   // a later one finished: its place is free for the next file
+            collect(files[done].file) {
+                let said = try r.result.get()
+                try take(r.worker)
+                return said
+            }
+            lock.lock(); workers.removeAll { $0 === r.worker }; lock.unlock()
+            done += 1
+        }
         notes += small.count > 3 ? [L("\(small.count) Dateien sind schon gut komprimiert.", "\(small.count) files are already well compressed.")] : small
         // the same note for every GIF only once
         var seen = Set<String>()
         notes = notes.filter { seen.insert($0).inserted }
         if !problems.isEmpty { throw Fail((Self.grouped(problems) + notes).joined(separator: "\n")) }
         if !notes.isEmpty { throw Note(notes.joined(separator: "\n")) }
+    }
+
+    private func convert(_ group: String, _ op: String, _ file: URL, action: String) throws {
+        switch group {
+        case "img": try image(op, file)
+        case "vid": try video(op, file)
+        case "aud": try audio(op, file)
+        case "pdf": try pdf(op, file)
+        case "doc": try document(op, file)
+        case "app": try office(op, file)
+        case "arc": try archive(op, file)
+        case "mix": try mixed(op, file)
+        default: throw Fail(L("Unbekannte Aktion \(action)", "Unknown action \(action)"))
+        }
+    }
+
+    /// Rough memory a picture takes while it is converted; nil = this file has to run on its own
+    private func memoryNeeded(_ group: String, _ op: String, _ file: URL) -> Int? {
+        guard group == "img" || group == "mix" && Kinds.kind(file, look: false) == .image else { return nil }
+        let ext = Kinds.norm(file)
+        // SVG is drawn on the main thread, EPS by Ghostscript at a size not known yet, videos by ffmpeg on all cores
+        if ["svg", "eps", "ai"].contains(ext) || op == "mp4" || op.contains("fmt=mp4") { return nil }
+        guard let s = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return 0 }
+        if ext == "gif", CGImageSourceGetCount(s) > 1 { return nil }   // animated: ffmpeg
+        let (w, h) = pixelSize(s)
+        // decoded picture, a turned or flattened copy and the encoder's buffers, 4 bytes per pixel each
+        return w * h * 16
+    }
+
+    /// Gives a worker's result its name, as `produce` would have done right away
+    private func take(_ worker: Converter) throws {
+        guard let h = worker.held else { return }
+        defer { worker.discard() }
+        let final = freeURL(h.dir, h.name, h.ext)
+        try fm.moveItem(at: h.tmp, to: final)
+        outputs.append(final)
+    }
+
+    /// Removes a worker's hidden folder
+    private func discard() {
+        guard let h = held, let owner = parent else { return }
+        held = nil
+        let work = h.tmp.deletingLastPathComponent()
+        try? fm.removeItem(at: work)
+        owner.lock.lock(); owner.workFolders.remove(work); owner.lock.unlock()
     }
 
     /// System errors in plain words; the ones that name Isomer's hidden work folder would only confuse
@@ -305,7 +497,14 @@ final class Converter {
     }
 
     /// Hidden work folders a crash or forced quit left behind in this folder (older than a day, so never one in use)
+    /// Once per folder and ten minutes: listing a full folder before every single file takes longer than converting it.
     func sweepStale(_ dir: URL) {
+        let owner = parent ?? self, key = dir.standardizedFileURL
+        owner.lock.lock()
+        let due = owner.swept[key].map { Date().timeIntervalSince($0) > 600 } ?? true
+        if due { owner.swept[key] = Date() }
+        owner.lock.unlock()
+        guard due else { return }
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: []) else { return }
         let old = Date().addingTimeInterval(-86_400)
         for u in items where u.lastPathComponent.hasPrefix(".umwandeln-") {
@@ -326,16 +525,31 @@ final class Converter {
         // own hidden folder, so leftovers from helper tools are reliably removed too
         sweepStale(dir)
         let work = dir.appendingPathComponent(".umwandeln-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: work, withIntermediateDirectories: false)
-        lock.lock(); workFolders.insert(work); lock.unlock()
+        // all hidden folders are known to the converter the app talks to; none appears after it was told to stop
+        let owner = parent ?? self
+        owner.lock.lock()
+        do {
+            defer { owner.lock.unlock() }
+            if owner.cancelled { throw Fail(L("Abgebrochen", "Cancelled")) }
+            try fm.createDirectory(at: work, withIntermediateDirectories: false)
+            owner.workFolders.insert(work)
+        }
+        var keep = false
         defer {
-            try? fm.removeItem(at: work)
-            lock.lock(); workFolders.remove(work); lock.unlock()
+            if !keep {
+                try? fm.removeItem(at: work)
+                owner.lock.lock(); owner.workFolders.remove(work); owner.lock.unlock()
+            }
         }
         let tmp = work.appendingPathComponent("ausgabe").appendingPathExtension(ext)
         try body(tmp)
         if cancelled { throw Fail(L("Abgebrochen", "Cancelled")) }
         guard fm.fileExists(atPath: tmp.path) else { throw Fail(Self.cantConvert) }
+        if parent != nil {
+            held = (tmp, dir, name, ext)
+            keep = true
+            return
+        }
         let final = freeURL(dir, name, ext)
         try fm.moveItem(at: tmp, to: final)
         outputs.append(final)
@@ -478,7 +692,7 @@ final class Converter {
                 .split(separator: "\n").suffix(3).joined(separator: "\n")
             // Technical message only in the log, a readable sentence in the window
             FileHandle.standardError.write(Data("\(tool) (\(p.terminationStatus)): \(msg)\n".utf8))
-            if msg.contains("No space left") { throw Fail(L("Auf dem Laufwerk ist nicht genug Platz.", "There isn’t enough space on the disk.")) }
+            if msg.contains("No space left") { throw Fail(Self.diskFull) }
             throw Fail(Self.cantConvert)
         }
         return p.terminationStatus
@@ -581,8 +795,8 @@ final class Converter {
         guard CGImageDestinationFinalize(dest) else { throw Fail(Self.cantConvert) }
     }
 
-    func pixelSize(_ s: CGImageSource) -> (Int, Int) {
-        let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] ?? [:]
+    func pixelSize(_ s: CGImageSource, page: Int = 0) -> (Int, Int) {
+        let p = CGImageSourceCopyPropertiesAtIndex(s, page, nil) as? [CFString: Any] ?? [:]
         var w = p[kCGImagePropertyPixelWidth] as? Int ?? 0
         var h = p[kCGImagePropertyPixelHeight] as? Int ?? 0
         if let o = p[kCGImagePropertyOrientation] as? Int, o >= 5 { swap(&w, &h) }
@@ -590,15 +804,15 @@ final class Converter {
     }
 
     /// Image with rotation applied, optionally scaled down
-    func oriented(_ s: CGImageSource, maxPixel: Int? = nil) throws -> CGImage {
-        let (w, h) = pixelSize(s)
+    func oriented(_ s: CGImageSource, maxPixel: Int? = nil, page: Int = 0) throws -> CGImage {
+        let (w, h) = pixelSize(s, page: page)
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel ?? max(w, h, 1),
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        guard let img = CGImageSourceCreateThumbnailAtIndex(s, 0, opts as CFDictionary) else { throw Fail(Self.cantRead) }
+        guard let img = CGImageSourceCreateThumbnailAtIndex(s, page, opts as CFDictionary) else { throw Fail(Self.cantRead) }
         return img
     }
 
@@ -673,8 +887,18 @@ final class Converter {
         if ext == "gif", CGImageSourceGetCount(s) > 1 {
             if op.hasPrefix("max") || op.hasPrefix("scale") { return try animatedGIF(op, file, s) }
             if op == "strip" { throw Note(L("„\(file.lastPathComponent)“: GIFs enthalten keine Orts- oder Kameradaten.", "“\(file.lastPathComponent)”: GIFs hold no location or camera data.")) }
+            leavesOut.insert(file)   // a still picture from here on
             if op == "webp", !salvaged.contains(where: { $0.contains(file.lastPathComponent) }) { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
+        } else if ext != "gif", animated(file, s) {
+            leavesOut.insert(file)
+            // the pieces of a PNG are picked one by one, with every frame
+            if ["png", "webp", "gif"].contains(op) || op == "compress" || op.hasPrefix("max") || op.hasPrefix("scale") || (op == "strip" && !(ext == "png" && orientation(s) == 1)) {
+                onlyFirstFrame(file)
+            }
         }
+
+        // a scan with several pages: PDF and "without metadata" keep them all, a picture holds one
+        if ext == "tiff", op != "pdf", op != "strip", pageIndices(s, file).count > 1 { salvaged.append(onlyFirstPage(file, s)) }
 
         switch op {
         case "jpg", "png", "heic", "avif", "tiff", "webp", "gif", "bmp", "ico", "icns":
@@ -710,7 +934,7 @@ final class Converter {
         case "pdf":
             try produce(dir, baseName(file), "pdf") { out in
                 let doc = PDFDocument()
-                doc.insert(try pdfPage(file), at: 0)
+                for page in try pdfPages(file) { doc.insert(page, at: doc.pageCount) }
                 guard doc.write(to: out) else { throw Fail(Self.cantConvert) }
             }
 
@@ -722,7 +946,8 @@ final class Converter {
             let alpha = try ["jpg", "jpeg", "bmp"].contains(ext) ? false : hasAlpha(oriented(s, maxPixel: 64))
             // Transparency is only preserved as PNG (JPEG would get black areas)
             if ext == "png" || (alpha && !["heic", "avif", "webp"].contains(ext)) {
-                let input = ext == "png" ? file : nil
+                // pngquant drops the note that the picture is turned: then the pixels are turned first
+                let input = ext == "png" && orientation(s) == 1 ? file : nil
                 try produce(dir, name, "png") { out in
                     var src = input
                     let tmp = out.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".png")
@@ -772,12 +997,21 @@ final class Converter {
             let outExt = imageTypes[ext] != nil ? ext : (ext == "webp" ? "webp" : "jpg")
             try produce(dir, baseName(file, L("ohne Metadaten", "no metadata")), outExt) { out in
                 if outExt == "webp" { return try writeWebP(try oriented(s), to: out, quality: 0.9) }
-                if outExt == ext, let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[ext]! as CFString, 1, nil) {
+                let clean = { [self] (url: URL) in CGImageSourceCreateWithURL(url as CFURL, nil).map { !tellsMore($0) } ?? false }
+                // HEIC and AVIF: the same, in most photos nothing is removed
+                if ["heic", "avif"].contains(ext), let bare = Self.bare(heif: try Data(contentsOf: file)) {
+                    try bare.write(to: out)
+                    if clean(out) { return }
+                    try? fm.removeItem(at: out)
+                }
+                // PNG: Image I/O reports success and leaves everything in, so the pieces are picked here
+                if ext == "png", orientation(s) == 1, let clean = Self.bare(png: try Data(contentsOf: file)) { return try clean.write(to: out) }
+                if outExt == ext, ext != "png", let dest = CGImageDestinationCreateWithURL(out as CFURL, imageTypes[ext]! as CFString, 1, nil) {
                     // lossless: only the metadata is replaced, rotation stays
-                    let orientation = (CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1
+                    let turned = orientation(s)
                     let meta = CGImageMetadataCreateMutable()
-                    if orientation != 1 {
-                        CGImageMetadataSetValueMatchingImageProperty(meta, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation, orientation as CFNumber)
+                    if turned != 1 {
+                        CGImageMetadataSetValueMatchingImageProperty(meta, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation, turned as CFNumber)
                     }
                     let opts: [CFString: Any] = [
                         kCGImageDestinationMetadata: meta,
@@ -786,15 +1020,226 @@ final class Converter {
                         kCGImageMetadataShouldExcludeXMP: true,
                     ]
                     var err: Unmanaged<CFError>?
-                    if CGImageDestinationCopyImageSource(dest, s, opts as CFDictionary, &err) { return }
+                    if CGImageDestinationCopyImageSource(dest, s, opts as CFDictionary, &err), clean(out) { return }
                 }
                 try? fm.removeItem(at: out)
+                if ext == "tiff" { return try bareTIFF(s, to: out) }
                 try write(try oriented(s), to: out, ext: outExt, quality: outExt == "jpg" ? 0.92 : nil)   // re-encoded, without metadata
             }
 
         default:
             throw Fail(L("Unbekannte Bildaktion \(op)", "Unknown image action \(op)"))
         }
+    }
+
+    func orientation(_ s: CGImageSource) -> Int {
+        (CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1
+    }
+
+    /// Whether a picture still says where, when, by whom or with what it was taken
+    func tellsMore(_ s: CGImageSource) -> Bool {
+        // what describes the picture itself
+        let technical: Set<String> = ["Orientation", "XResolution", "YResolution", "ResolutionUnit", "Compression", "PhotometricInterpretation",
+                                      "TileWidth", "TileLength", "PixelXDimension", "PixelYDimension", "ColorSpace", "ExifVersion",
+                                      "FlashPixVersion", "ComponentsConfiguration", "SceneCaptureType"]
+        return (0..<CGImageSourceGetCount(s)).contains { i in
+            let p = CGImageSourceCopyPropertiesAtIndex(s, i, nil) as? [CFString: Any] ?? [:]
+            func says(_ key: CFString) -> Bool { (p[key] as? [String: Any])?.keys.contains { !technical.contains($0) } ?? false }
+            return p[kCGImagePropertyGPSDictionary] != nil || p[kCGImagePropertyMakerAppleDictionary] != nil
+                || says(kCGImagePropertyIPTCDictionary) || says(kCGImagePropertyTIFFDictionary) || says(kCGImagePropertyExifDictionary)
+        }
+    }
+
+    /// A HEIC or AVIF file whose metadata is overwritten where it stands: nothing moves, so picture, rotation, depth
+    /// and HDR layers stay exactly as they are. nil = not laid out as expected
+    static func bare(heif data: Data) -> Data? {
+        var d = [UInt8](data)
+        func number(_ at: Int, _ bytes: Int) -> Int? {
+            guard at >= 0, bytes <= 8, at + bytes <= d.count else { return nil }
+            return d[at..<(at + bytes)].reduce(0) { $0 << 8 | Int($1) } as Int
+        }
+        /// The boxes in a range: name, start and end of the content
+        func boxes(_ from: Int, _ to: Int) -> [(name: String, from: Int, to: Int)] {
+            var list: [(String, Int, Int)] = [], i = from
+            while i + 8 <= to, var size = number(i, 4) {
+                var head = 8
+                if size == 1 { guard let long = number(i + 8, 8) else { break }; size = long; head = 16 }
+                if size == 0 { size = to - i }
+                guard size >= head, size <= to - i else { break }
+                list.append((String(decoding: d[(i + 4)..<(i + 8)], as: UTF8.self), i + head, i + size))
+                i += size
+            }
+            return list
+        }
+        guard let meta = boxes(0, d.count).first(where: { $0.name == "meta" }) else { return nil }
+        let inside = boxes(meta.from + 4, meta.to)
+        guard let infos = inside.first(where: { $0.name == "iinf" }), let places = inside.first(where: { $0.name == "iloc" }),
+              let infoVersion = number(infos.from, 1), let version = number(places.from, 1), version <= 2 else { return nil }
+        // which parts of the file are metadata
+        var kinds: [Int: String] = [:]
+        for info in boxes(infos.from + (infoVersion == 0 ? 6 : 8), infos.to) where info.name == "infe" {
+            guard let v = number(info.from, 1), v == 2 || v == 3, let id = number(info.from + 4, v == 2 ? 2 : 4) else { return nil }
+            let at = info.from + 4 + (v == 2 ? 2 : 4) + 2
+            guard at + 4 <= info.to else { return nil }
+            kinds[id] = String(decoding: d[at..<(at + 4)], as: UTF8.self)
+        }
+        // where they are
+        var i = places.from + 4
+        guard let sizes = number(i, 2) else { return nil }
+        let offsetSize = sizes >> 12, lengthSize = sizes >> 8 & 15, baseSize = sizes >> 4 & 15, indexSize = version == 0 ? 0 : sizes & 15
+        i += 2
+        let short = version < 2 ? 2 : 4
+        guard let count = number(i, short) else { return nil }
+        i += short
+        for _ in 0..<count {
+            guard let id = number(i, short) else { return nil }
+            i += short
+            var method = 0
+            if version > 0 { guard let m = number(i, 2) else { return nil }; method = m & 15; i += 2 }
+            i += 2
+            guard let base = number(i, baseSize), let parts = number(i + baseSize, 2) else { return nil }
+            i += baseSize + 2
+            for _ in 0..<parts {
+                i += indexSize
+                guard let offset = number(i, offsetSize), let length = number(i + offsetSize, lengthSize) else { return nil }
+                i += offsetSize + lengthSize
+                guard let kind = kinds[id], kind == "Exif" || kind == "mime" else { continue }
+                let (from, tooFar) = base.addingReportingOverflow(offset)
+                guard !tooFar, method == 0, parts == 1, from >= 0, length > 0, length <= d.count - from else { return nil }
+                let whole = from..<(from + length)
+                if kind == "mime" {
+                    let left = layersOnly(Data(d[whole]))
+                    d.replaceSubrange(whole, with: left + [UInt8](repeating: 0x20, count: length - left.count))
+                } else {
+                    // an Exif block without any entries
+                    let empty: [UInt8] = [0, 0, 0, 0, 0x4D, 0x4D, 0, 0x2A, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]
+                    guard length >= empty.count else { return nil }
+                    d.replaceSubrange(whole, with: empty + [UInt8](repeating: 0, count: length - empty.count))
+                }
+            }
+        }
+        return Data(d)
+    }
+
+    /// What describes the depth and HDR layers of a picture stays, everything else goes; never longer than before
+    static func layersOnly(_ xmp: Data) -> Data {
+        guard let all = CGImageMetadataCreateFromXMPData(xmp as CFData), let left = CGImageMetadataCreateMutableCopy(all),
+              let tags = CGImageMetadataCopyTags(all) as? [CGImageMetadataTag] else { return Data() }
+        var kept = 0
+        for tag in tags {
+            let space = CGImageMetadataTagCopyNamespace(tag) as String? ?? ""
+            if space.contains("ns.apple.com/") || space.contains("hdr-gain-map") { kept += 1; continue }
+            guard let prefix = CGImageMetadataTagCopyPrefix(tag), let name = CGImageMetadataTagCopyName(tag),
+                  CGImageMetadataRemoveTagWithPath(left, nil, "\(prefix):\(name)" as CFString) else { return Data() }
+        }
+        if kept == tags.count { return xmp }
+        guard kept > 0, let short = CGImageMetadataCreateXMPData(left, nil) as Data?, short.count <= xmp.count else { return Data() }
+        return short
+    }
+
+    /// A PNG with only the pieces that make up the picture (and its animation): nothing is re-encoded
+    static func bare(png data: Data) -> Data? {
+        let d = [UInt8](data)
+        guard d.count > 8, Array(d[0..<8]) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] else { return nil }
+        let keep: Set<String> = ["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "cICP", "mDCV", "cLLI",
+                                 "sBIT", "bKGD", "pHYs", "sPLT", "hIST", "acTL", "fcTL", "fdAT"]
+        var out = Data(d[0..<8])
+        var i = 8
+        while i + 12 <= d.count {
+            let length = Int(d[i]) << 24 | Int(d[i + 1]) << 16 | Int(d[i + 2]) << 8 | Int(d[i + 3])
+            guard i + 12 + length <= d.count else { return nil }
+            let type = String(decoding: d[(i + 4)..<(i + 8)], as: UTF8.self)
+            if type == "CgBI" { return nil }   // Apple’s own variant for iOS apps, unreadable without this piece
+            if keep.contains(type) { out.append(contentsOf: d[i..<(i + 12 + length)]) }
+            if type == "IEND" { return out }
+            i += 12 + length
+        }
+        return nil
+    }
+
+    /// Every page of a TIFF without its metadata, in full depth
+    func bareTIFF(_ s: CGImageSource, to out: URL) throws {
+        let n = CGImageSourceGetCount(s)
+        guard n > 0, let dest = CGImageDestinationCreateWithURL(out as CFURL, "public.tiff" as CFString, n, nil) else { throw Fail(Self.cantConvert) }
+        for i in 0..<n {
+            guard let page = CGImageSourceCreateImageAtIndex(s, i, nil) else { throw Fail(Self.cantRead) }
+            let p = CGImageSourceCopyPropertiesAtIndex(s, i, nil) as? [CFString: Any] ?? [:]
+            var keep: [CFString: Any] = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5]]   // LZW
+            for k in [kCGImagePropertyOrientation, kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] { keep[k] = p[k] }
+            CGImageDestinationAddImage(dest, page, keep as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest) else { throw Fail(Self.cantConvert) }
+    }
+
+    /// The pages of a TIFF; much smaller pictures in the shape of the first are previews of it, a small receipt is a page
+    func pageIndices(_ s: CGImageSource, _ file: URL) -> [Int] {
+        func size(_ i: Int) -> (w: Double, h: Double) {
+            let p = CGImageSourceCopyPropertiesAtIndex(s, i, nil) as? [CFString: Any] ?? [:]
+            return (Double(p[kCGImagePropertyPixelWidth] as? Int ?? 0), Double(p[kCGImagePropertyPixelHeight] as? Int ?? 0))
+        }
+        let first = size(0), long = max(first.w, first.h)
+        let count = max(1, CGImageSourceGetCount(s))
+        let marked = count > 1 ? smallerCopies(file) : []
+        return (0..<count).filter { i in
+            let page = size(i)
+            if i > 0, marked.count == count, marked[i], max(page.w, page.h) < long { return false }
+            // no page of a scan is that tiny
+            if i > 0, max(page.w, page.h) <= 256, max(page.w, page.h) * 4 <= long { return false }
+            // rounded to whole pixels, so the shape is only roughly the same
+            let sameShape = abs(page.w * first.h - page.h * first.w) <= long * 1.5
+            return i == 0 || !(sameShape && max(page.w, page.h) * 4 <= long)
+        }
+    }
+
+    /// Which pictures of a TIFF the file itself marks as a smaller copy of another one (previews, zoom levels of a
+    /// large scan). Image I/O doesn't pass this mark on. Empty if the file can't be read.
+    func smallerCopies(_ file: URL) -> [Bool] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
+        defer { try? handle.close() }
+        func bytes(_ at: UInt64, _ n: Int) -> [UInt8]? {
+            guard at < 1 << 48, (try? handle.seek(toOffset: at)) != nil, let d = try? handle.read(upToCount: n), d.count == n else { return nil }
+            return [UInt8](d)
+        }
+        guard let head = bytes(0, 16), head[0] == head[1], [0x49, 0x4D].contains(head[0]) else { return [] }
+        func number(_ b: ArraySlice<UInt8>) -> UInt64 {
+            (head[0] == 0x49 ? Array(b.reversed()) : Array(b)).reduce(0) { $0 << 8 | UInt64($1) }
+        }
+        let version = number(head[2..<4])
+        guard version == 42 || version == 43 else { return [] }
+        let big = version == 43   // BigTIFF, for files over 4 GB
+        let countSize = big ? 8 : 2, entry = big ? 20 : 12, link = big ? 8 : 4
+        var at = big ? number(head[8..<16]) : number(head[4..<8])
+        var marks: [Bool] = []
+        var seen = Set<UInt64>()
+        while at != 0, marks.count < 10_000, seen.insert(at).inserted {
+            guard let c = bytes(at, countSize), case let n = number(c[...]), n <= 65_535,
+                  let fields = bytes(at + UInt64(countSize), Int(n) * entry + link) else { return [] }
+            var mark = false
+            for f in stride(from: 0, to: Int(n) * entry, by: entry) where number(fields[f..<f + 2]) == 254 {
+                let value = f + (big ? 12 : 8), short = number(fields[f + 2..<f + 4]) == 3
+                mark = number(fields[value..<value + (short ? 2 : 4)]) & 1 == 1
+            }
+            marks.append(mark)
+            at = number(fields[(Int(n) * entry)...])
+        }
+        return marks
+    }
+
+    /// GIF, PNG and WebP can hold several frames
+    func animated(_ file: URL, _ s: CGImageSource) -> Bool {
+        ["gif", "png", "webp"].contains(Kinds.norm(file)) && CGImageSourceGetCount(s) > 1
+    }
+
+    func onlyFirstFrame(_ file: URL) {
+        let note = L("„\(file.lastPathComponent)“ ist animiert, übernommen wurde nur das erste Bild.",
+                     "“\(file.lastPathComponent)” is animated, only the first frame was kept.")
+        if !salvaged.contains(note) { salvaged.append(note) }
+    }
+
+    func onlyFirstPage(_ file: URL, _ s: CGImageSource) -> String {
+        let n = pageIndices(s, file).count
+        return L("„\(file.lastPathComponent)“ hat \(n) Seiten, übernommen wurde nur die erste. Als PDF bleiben alle erhalten.",
+                 "“\(file.lastPathComponent)” has \(n) pages, only the first was kept. As a PDF all of them stay.")
     }
 
     /// Smaller animated GIF with every frame, through ffmpeg (palette per GIF, so colors stay right)
@@ -828,6 +1273,7 @@ final class Converter {
         // animated GIFs: the paths that keep every frame
         if ext == "gif", let s = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(s) > 1 {
             if fmt == "gif" { return try image(!size.isEmpty ? size : small ? "compress" : "strip", file) }
+            leavesOut.insert(file)
             if fmt == "webp" { salvaged.append(L("„\(file.lastPathComponent)“ ist animiert, WebP bekommt nur das erste Bild. Für Bewegung: in MP4 umwandeln.", "“\(file.lastPathComponent)” is animated, the WebP only gets the first frame. To keep the motion: convert to MP4.")) }
         }
         switch [changes, !size.isEmpty, small, strip].filter({ $0 }).count {
@@ -840,6 +1286,8 @@ final class Converter {
         default: break
         }
         let s = try source(file)
+        if ext != "gif", animated(file, s) { onlyFirstFrame(file) }
+        if ext == "tiff", pageIndices(s, file).count > 1 { salvaged.append(onlyFirstPage(file, s)) }
         let writable = Set(imageTypes.keys).union(["webp"])
         let target = writable.contains(fmt) ? fmt : "jpg"
         var labels: [String] = []
@@ -887,9 +1335,16 @@ final class Converter {
     // MARK: PDF
 
     /// Image as a PDF page: long side as large as A4, full resolution is preserved
-    func pdfPage(_ file: URL) throws -> PDFPage {
+    func pdfPage(_ file: URL) throws -> PDFPage { try pdfPage(try source(file), 0) }
+
+    /// A picture as PDF pages: one, or every page of a scanned TIFF
+    func pdfPages(_ file: URL) throws -> [PDFPage] {
         let s = try source(file)
-        let img = try oriented(s)
+        return try (Kinds.norm(file) == "tiff" ? pageIndices(s, file) : [0]).map { i in try autoreleasepool { try pdfPage(s, i) } }
+    }
+
+    private func pdfPage(_ s: CGImageSource, _ index: Int) throws -> PDFPage {
+        let img = try oriented(s, page: index)
         let w = Double(img.width), h = Double(img.height)
         let scale = 842 / max(w, h)
         let ns = NSImage(cgImage: img, size: NSSize(width: w * scale, height: h * scale))
@@ -992,13 +1447,15 @@ final class Converter {
                     // image page written to a file right away, so decoded images don't pile up in memory
                     let part = out.deletingLastPathComponent().appendingPathComponent("seite-\(i).pdf")
                     try autoreleasepool {
+                        // opened only where it matters: an EPS or SVG would be drawn twice
+                        if ["gif", "png", "webp"].contains(Kinds.norm(f)), animated(f, try source(f)) { onlyFirstFrame(f) }
                         let single = PDFDocument()
-                        single.insert(try pdfPage(f), at: 0)
+                        for page in try pdfPages(f) { single.insert(page, at: single.pageCount) }
                         guard single.write(to: part) else { throw Fail(Self.cantConvert) }
                     }
-                    guard let d = PDFDocument(url: part), let p = d.page(at: 0) else { throw Fail(Self.cantConvert) }
+                    guard let d = PDFDocument(url: part), d.pageCount > 0 else { throw Fail(Self.cantConvert) }
                     sources.append(d)
-                    pages.append(p)
+                    for n in 0..<d.pageCount { if let p = d.page(at: n) { pages.append(p) } }
                 }
             }
             try save(pages, to: out)
@@ -1019,14 +1476,18 @@ final class Converter {
             for i in 0..<n {
                 if cancelled { if target != dir { dropIfEmpty(target) }; return }
                 progress(Double(i) / Double(n))
-                guard let page = doc.page(at: i) else { continue }
-                let name = n == 1 ? baseName(file) : L("Seite ", "Page ") + String(repeating: "0", count: max(0, digits - String(i + 1).count)) + "\(i + 1)"
-                try produce(target, name, op) { out in
-                    try write(try render(page, dpi: 200), to: out, ext: op, quality: op == "jpg" ? 0.9 : nil)
+                // each page's picture is released right away, a long PDF would otherwise take gigabytes
+                try autoreleasepool {
+                    guard let page = doc.page(at: i) else { return }
+                    let name = n == 1 ? baseName(file) : L("Seite ", "Page ") + String(repeating: "0", count: max(0, digits - String(i + 1).count)) + "\(i + 1)"
+                    try produce(target, name, op) { out in
+                        try write(try render(page, dpi: 200), to: out, ext: op, quality: op == "jpg" ? 0.9 : nil)
+                    }
                 }
             }
 
         case "txt":
+            leavesOut.insert(file)
             let doc = try openPDF(file)
             var text = doc.string ?? ""
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = try recognizedText(doc) }   // scanned
@@ -1034,6 +1495,7 @@ final class Converter {
             try produce(dir, baseName(file), "txt") { out in try text.write(to: out, atomically: false, encoding: .utf8) }
 
         case "docx", "epub", "md":
+            leavesOut.insert(file)   // the text without pictures and layout
             let doc = try openPDF(file)
             let all = NSMutableAttributedString()
             for i in 0..<doc.pageCount {
@@ -1140,6 +1602,7 @@ final class Converter {
                 throw Note(L("„\(file.lastPathComponent)“ ist geschützt. Erst das Passwort entfernen, dann verkleinern.",
                              "“\(file.lastPathComponent)” is protected. Remove the password first, then make it smaller."))
             }
+            let pages = PDFDocument(url: file)?.pageCount
             let strong = op == "compress2"
             let res = strong ? "100" : "150"
             try produce(dir, baseName(file, L("komprimiert", "compressed")), "pdf") { out in
@@ -1147,6 +1610,7 @@ final class Converter {
                 try run("gs", [
                     "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.6", "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER",
                     "-dPDFSETTINGS=" + (strong ? "/screen" : "/ebook"),
+                    "-dAutoRotatePages=/None",   // it would turn pages with mostly sideways text
                     "-dDetectDuplicateImages=true", "-dCompressFonts=true", "-dSubsetFonts=true",
                     "-dDownsampleColorImages=true", "-dColorImageResolution=\(res)", "-dColorImageDownsampleThreshold=1.3",
                     "-dDownsampleGrayImages=true", "-dGrayImageResolution=\(res)", "-dGrayImageDownsampleThreshold=1.3",
@@ -1154,6 +1618,11 @@ final class Converter {
                     "-sOutputFile=" + out.path.replacingOccurrences(of: "%", with: "%%"), file.path,   // gs reads % in the output name as a page-number format
                 ])
                 try requireSmaller(out, than: file, strong ? alreadySmall(file) : L("„\(file.lastPathComponent)“ ist schon gut komprimiert. „Stark verkleinern“ holt vielleicht noch mehr heraus.", "“\(file.lastPathComponent)” is already well compressed. “Make Much Smaller” may still help."))
+                // Ghostscript leaves out what it can't read and still reports success
+                if pages == nil || PDFDocument(url: out)?.pageCount != pages {
+                    salvaged.append(L("„\(file.lastPathComponent)“ ist beschädigt oder unvollständig geladen. Im Ergebnis können Seiten fehlen.",
+                                      "“\(file.lastPathComponent)” is damaged or was not fully downloaded. Pages may be missing from the result."))
+                }
             }
 
         default:
@@ -1184,7 +1653,8 @@ final class Converter {
     }
 
     func render(_ page: PDFPage, dpi: Double) throws -> CGImage {
-        let box = page.bounds(for: .mediaBox)
+        // what Preview shows: a page that was cropped keeps the rest of it hidden inside
+        let box = page.bounds(for: .cropBox)
         let rotated = page.rotation % 180 != 0
         let pw = rotated ? box.height : box.width, ph = rotated ? box.width : box.height
         let scale = dpi / 72
@@ -1196,7 +1666,7 @@ final class Converter {
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.interpolationQuality = .high
         ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
+        page.draw(with: .cropBox, to: ctx)
         guard let img = ctx.makeImage() else { throw Fail(Self.cantConvert) }
         return img
     }
@@ -1232,6 +1702,13 @@ final class Converter {
         var v = "", a = "", pix = "", bits = 0, duration = 0.0
         /// a cover picture next to the sound (songs, podcasts)
         var cover = false
+        var subtitles = false
+        /// Streams to take the sound from. Newer iPhones record a second track (APAC) that ffmpeg can't read:
+        /// asking for all of them would make the whole conversion fail
+        var sound = ["0:a?"]
+        var firstSound = "0:a:0"
+        /// a sound track nothing but Apple’s own players can read
+        var spatial = false
         /// neither picture nor sound found: unreadable, e.g. a recording that was cut off
         var empty: Bool { v.isEmpty && a.isEmpty }
         /// H.264/HEVC that Apple devices play: copied as it is; 4:4:4 or 10-bit H.264 is re-encoded instead
@@ -1247,6 +1724,7 @@ final class Converter {
     /// The two sentences for everything that goes wrong inside a file; the details are only in the log
     static let cantRead = L("Die Datei lässt sich nicht lesen. Vielleicht ist sie beschädigt.",
                             "The file can’t be read. It may be damaged.")
+    static let diskFull = L("Auf dem Laufwerk ist nicht genug Platz.", "There isn’t enough space on the disk.")
     static let cantConvert = L("Die Datei ließ sich nicht umwandeln. Vielleicht ist sie beschädigt oder ungewöhnlich aufgebaut.",
                                "The file couldn’t be converted. It may be damaged or unusually built.")
 
@@ -1271,7 +1749,15 @@ final class Converter {
             r.pix = v["pix_fmt"] as? String ?? ""
         }
         r.cover = streams.contains { $0["codec_type"] as? String == "video" && cover($0) }
-        if let a = streams.first(where: { $0["codec_type"] as? String == "audio" }) {
+        r.subtitles = streams.contains { $0["codec_type"] as? String == "subtitle" }
+        let audio = streams.filter { $0["codec_type"] as? String == "audio" }
+        let known = audio.indices.filter { !["", "none", "unknown", "apple_apac"].contains(audio[$0]["codec_name"] as? String ?? "") }
+        if known.count < audio.count, let first = known.first {
+            r.spatial = true
+            r.sound = known.map { "0:a:\($0)" }
+            r.firstSound = "0:a:\(first)"
+        }
+        if let a = known.first.map({ audio[$0] }) {
             r.a = a["codec_name"] as? String ?? ""
             r.bits = Int(a["bits_per_raw_sample"] as? String ?? "") ?? 0
         }
@@ -1298,6 +1784,8 @@ final class Converter {
         } catch {
             guard !cancelled else { throw error }
             try? fm.removeItem(at: out)
+            // a full disk doesn't get emptier by encoding everything again
+            if (error as? Fail)?.text == Self.diskFull { throw error }
             // the media engine refused the file (damaged or unusual): the same again, decoded in software
             if hardwareDecode { return try ffmpeg(input, args, out: out, duration: duration, retry: retry, hardwareDecode: false) }
             guard let retry = retry ?? software(args) else { throw error }
@@ -1368,9 +1856,16 @@ final class Converter {
         if p.v.isEmpty { return try soundOnly(op, file, p) }
         let ext = Kinds.norm(file)
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
-        let maps = ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0"]
+        let sound = p.sound.flatMap { ["-map", $0] }
+        let maps = ["-map", "0:v:0"] + sound + ["-map_metadata", "0"]
         let aacArgs = ["-c:a", "aac_at", "-b:a", "192k"] + fill
         let reencode = maps + (tenBit ? hevc(22, tenBit: true) : h264(20)) + aacArgs
+        if op == "gif" || op == "mute" || Kinds.audioTargets.contains(op) {
+            leavesOut.insert(file)
+        } else {
+            if p.subtitles { salvaged.append(noSubtitles(file)) }
+            if p.spatial { salvaged.append(noSpatial(file)) }
+        }
 
         switch op {
         case "mp4", "mov":
@@ -1391,11 +1886,11 @@ final class Converter {
 
         case "mkv":
             // MKV holds almost any codec: just repack
-            let args = ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-c", "copy"]
+            let args = maps + ["-c", "copy"]
             try produce(dir, baseName(file), "mkv") { try ffmpeg(file, args, out: $0, duration: p.duration, retry: reencode) }
 
         case "webm":
-            let maps = ["-map", "0:v:0", "-map", "0:a?"]
+            let maps = ["-map", "0:v:0"] + sound
             let vp9 = maps + ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4",
                               "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"] + fill
             if ["vp8", "vp9", "av1"].contains(p.v) && ["", "opus", "vorbis"].contains(p.a) {
@@ -1457,9 +1952,23 @@ final class Converter {
         }
     }
 
+    func noSubtitles(_ file: URL) -> String {
+        L("„\(file.lastPathComponent)“: Die Untertitel wurden nicht übernommen.", "“\(file.lastPathComponent)”: the subtitles were not carried over.")
+    }
+
+    func noSpatial(_ file: URL) -> String {
+        L("„\(file.lastPathComponent)“: Der räumliche Ton wurde nicht übernommen, nur der normale.", "“\(file.lastPathComponent)”: the spatial sound was not carried over, only the regular one.")
+    }
+
+    /// Where the title and artist of a song are: Ogg files keep them with the sound, all others with the file
+    func tags(_ file: URL) -> [String] {
+        ["-map_metadata", ["ogg", "oga", "opus"].contains(file.pathExtension.lowercased()) ? "0:s:a:0" : "0"]
+    }
+
     /// A video file that only holds sound (a song or podcast saved as .mp4): sound formats as usual,
     /// video formats get just the sound, things that need a picture say so
     func soundOnly(_ op: String, _ file: URL, _ p: Probe) throws {
+        if p.spatial { salvaged.append(noSpatial(file)) }
         switch op {
         case _ where Kinds.audioTargets.contains(op):
             try soundTrack(op, file, p)
@@ -1474,7 +1983,7 @@ final class Converter {
             default: ["aac", "alac", "mp3"]
             }
             let codec = fits.contains(p.a) ? copy : again
-            let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+            let base = ["-map", p.firstSound, "-vn", "-map_metadata", "0"]
             let fast = ["mp4", "mov"].contains(op) ? ["-movflags", "+faststart"] : []
             try produce(file.deletingLastPathComponent(), baseName(file), op) {
                 try ffmpeg(file, base + codec + fast, out: $0, duration: p.duration, retry: codec == copy ? base + again + fast : nil)
@@ -1486,14 +1995,15 @@ final class Converter {
 
     /// The sound of a file in an audio format; copied when the codec already fits, re-encoded if copying fails
     func soundTrack(_ op: String, _ file: URL, _ p: Probe) throws {
+        if !p.v.isEmpty { leavesOut.insert(file) }
         // the cover picture goes along where the format can hold one
         let withCover = p.cover && p.v.isEmpty && ["mp3", "m4a", "alac", "flac"].contains(op)
-        let base = withCover ? ["-map", "0:a:0", "-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic", "-map_metadata", "0"]
-                             : ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+        let base = withCover ? ["-map", p.firstSound, "-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"] + tags(file)
+                             : ["-map", p.firstSound, "-vn"] + tags(file)
         let codec = audioCodec(op, p)
         try produce(file.deletingLastPathComponent(), baseName(file), audioExt(op)) {
             // the retry leaves the cover out: an unusual cover format is the likelier trouble
-            let plain = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+            let plain = ["-map", p.firstSound, "-vn"] + tags(file)
             try ffmpeg(file, base + codec, out: $0, duration: p.duration,
                        retry: codec.contains("copy") || withCover ? plain + audioCodec(op, p, copy: false) : nil)
         }
@@ -1524,7 +2034,10 @@ final class Converter {
         if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.v.isEmpty { return try soundOnly(mute ? "mute" : small ? "compress" : container, file, p) }
         let tenBit = p.pix.contains("10") || p.pix.contains("12")
-        var args = ["-map", "0:v:0"] + (mute ? [] : ["-map", "0:a?"]) + ["-map_metadata", "0"]
+        if mute { leavesOut.insert(file) }
+        if p.subtitles { salvaged.append(noSubtitles(file)) }
+        if p.spatial, !mute { salvaged.append(noSpatial(file)) }
+        var args = ["-map", "0:v:0"] + (mute ? [] : p.sound.flatMap { ["-map", $0] }) + ["-map_metadata", "0"]
         if !size.isEmpty { args += ["-vf", scaleFilter(size)] }
         if container == "webm" {
             args += ["-c:v", "libvpx-vp9", "-crf", small ? "38" : "32", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]
@@ -1595,13 +2108,14 @@ final class Converter {
             let p = probe(file)
             if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
             if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
+            if p.spatial { salvaged.append(noSpatial(file)) }
             let codec: [String] = switch fmt {
             case "mp3": ["-c:a", "libmp3lame", "-q:a", "5"]
             case "opus": ["-c:a", "libopus", "-b:a", "96k"]
             default: ["-c:a", "aac_at", "-b:a", "128k"]
             }
             try produce(file.deletingLastPathComponent(), baseName(file, L("komprimiert", "compressed")), fmt) {
-                try ffmpeg(file, ["-map", "0:a:0", "-vn", "-map_metadata", "0"] + codec + fill, out: $0, duration: p.duration)
+                try ffmpeg(file, ["-map", p.firstSound, "-vn"] + tags(file) + codec + fill, out: $0, duration: p.duration)
             }
             return
         }
@@ -1609,7 +2123,8 @@ final class Converter {
         let p = probe(file)
         if p.empty { throw Fail(fm.fileExists(atPath: file.path) ? Self.unreadable : L("Die Datei ist nicht mehr da.", "The file is gone.")) }
         if p.a.isEmpty { throw Fail(L("Die Datei hat keinen Ton.", "The file has no sound.")) }
-        let base = ["-map", "0:a:0", "-vn", "-map_metadata", "0"]
+        if p.spatial { salvaged.append(noSpatial(file)) }
+        let base = ["-map", p.firstSound, "-vn"] + tags(file)
         switch op {
         case _ where Kinds.audioTargets.contains(op):
             try soundTrack(op, file, p)
@@ -1652,7 +2167,7 @@ final class Converter {
     func archiveExt(_ fmt: String) -> String { ["tgz": "tar.gz", "txz": "tar.xz", "tbz2": "tar.bz2"][fmt] ?? fmt }
 
     /// Names are relative to `base`
-    func writeArchive(_ names: [String], from base: URL, fmt: String, to out: URL) throws {
+    func writeArchive(_ names: [String], from base: URL, fmt: String, unpacked: Bool = false, to out: URL) throws {
         // what goes in, with sizes: for a real progress bar (as Finder shows when compressing) and to pick the compression
         let items = names.map { base.appendingPathComponent($0) }
         let all = Kinds.expand(items, limit: 200_000)
@@ -1701,11 +2216,15 @@ final class Converter {
         watch.resume()
         defer { watch.cancel() }
         progress(total > 0 ? 0 : nil)
-        if fmt == "zip", names.count == 1 {
+        // ditto follows a link given to it by name: one from someone else's archive could lead to any file on this Mac
+        var isDirectory: ObjCBool = false
+        if fmt == "zip", names.count == 1, fm.fileExists(atPath: items[0].path, isDirectory: &isDirectory),
+           !unpacked || (try? fm.attributesOfItem(atPath: base.appendingPathComponent(names[0]).path)[.type] as? FileAttributeType) != .typeSymbolicLink {
             // like Finder's "Compress": readable everywhere, keeps Mac file details separately
             // ditto -V: "123 bytes for ./Folder/file" after each file
             try run(Self.ditto, ["-V", "-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl"] + (store ? ["--zlibCompressionLevel", "0"] : [])
-                    + ["--keepParent", base.appendingPathComponent(names[0]).path, out.path], onErrLine: { line in
+                    + (isDirectory.boolValue ? ["--keepParent"] : [])   // for a file it would add the folder it lies in
+                    + [base.appendingPathComponent(names[0]).path, out.path], onErrLine: { line in
                 guard let r = line.range(of: " bytes for "), let n = Int(line[..<r.lowerBound]) else { return }
                 report(n)
             })
@@ -1741,6 +2260,7 @@ final class Converter {
                 try run(Self.ditto, ["-x", "-k", file.path, dir.path])
             } else {
                 try run(Self.tar, ["-x", "--no-same-owner", "-f", file.path, "-C", dir.path])
+                quarantine(dir, like: file)
             }
         } catch {
             if cancelled { throw error }
@@ -1749,6 +2269,26 @@ final class Converter {
         // Mac details from zips made elsewhere, not real files
         try? fm.removeItem(at: dir.appendingPathComponent("__MACOSX"))
         try? fm.removeItem(at: dir.appendingPathComponent(".DS_Store"))
+    }
+
+    /// A downloaded archive passes its mark on to what was inside, so macOS checks programs before they first open
+    /// (ditto and Archive Utility do so, tar doesn't)
+    func quarantine(_ dir: URL, like file: URL) {
+        let key = "com.apple.quarantine"
+        let n = getxattr(file.path, key, nil, 0, 0, 0)
+        guard n > 0 else { return }
+        var mark = [UInt8](repeating: 0, count: n)
+        guard getxattr(file.path, key, &mark, n, 0, 0) == n,
+              let all = fm.enumerator(at: dir, includingPropertiesForKeys: nil) else { return }
+        for case let url as URL in all {
+            guard setxattr(url.path, key, mark, n, 0, XATTR_NOFOLLOW) != 0, errno == EACCES else { continue }
+            // write-protected: open it for a moment
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else { continue }
+            chmod(url.path, info.st_mode & 0o7777 | S_IWUSR)
+            setxattr(url.path, key, mark, n, 0, XATTR_NOFOLLOW)
+            chmod(url.path, info.st_mode & 0o7777)
+        }
     }
 
     func archive(_ op: String, _ file: URL) throws {
@@ -1782,7 +2322,7 @@ final class Converter {
             return
         }
         if Kinds.norm(file) == op { throw Note(L("„\(file.lastPathComponent)“ ist schon in diesem Format.", "“\(file.lastPathComponent)” is already in this format.")) }
-        try produce(dir, Kinds.stem(file), archiveExt(op)) { try writeArchive(top, from: work, fmt: op, to: $0) }
+        try produce(dir, Kinds.stem(file), archiveExt(op)) { try writeArchive(top, from: work, fmt: op, unpacked: true, to: $0) }
     }
 
     // MARK: Pages, Numbers and Keynote (and Office files through them)
@@ -1957,7 +2497,7 @@ final class Converter {
         }
         if let t = types[ext] {
             var opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: t]
-            if t == .html { opts[.characterEncoding] = String.Encoding.utf8.rawValue }
+            if t == .html, let d = try? Data(contentsOf: file), Self.isUTF8(d) { opts[.characterEncoding] = String.Encoding.utf8.rawValue }
             return try onMain { try NSAttributedString(url: file, options: opts, documentAttributes: nil) }
         }
         // Text and Markdown: as flowing text in a readable font
@@ -1969,6 +2509,17 @@ final class Converter {
             .font: NSFont(name: "Helvetica Neue", size: 11) ?? NSFont.systemFont(ofSize: 11),
             .paragraphStyle: style,
         ])
+    }
+
+    /// Older pages in another encoding say so themselves or have umlauts that aren’t UTF-8; a single damaged character doesn’t count
+    static func isUTF8(_ page: Data) -> Bool {
+        if String(data: page, encoding: .utf8) != nil { return true }
+        if String(decoding: page.prefix(4096), as: UTF8.self).range(of: "charset", options: .caseInsensitive) != nil { return false }
+        var good = 0, bad = 0
+        for c in String(decoding: page, as: UTF8.self).unicodeScalars where !c.isASCII {
+            if c == "\u{FFFD}" { bad += 1 } else { good += 1 }
+        }
+        return good > bad
     }
 
     func document(_ op: String, _ input: URL) throws {
@@ -1989,9 +2540,15 @@ final class Converter {
             defer { try? fm.removeItem(at: tmp) }
             file = tmp.appendingPathComponent(baseName(input)).appendingPathExtension(hasPages ? "docx" : "html")
             if hasPages { try iwork(.pages, input, "docx", to: file) } else { try pagesToHTML(input, to: file) }
-            return try documentFrom(file, op, named: baseName(input), in: dir)
+            return try documentFrom(file, op, from: input, named: baseName(input), in: dir)
         }
-        try documentFrom(file, op, named: baseName(input), in: dir)
+        try documentFrom(file, op, from: input, named: baseName(input), in: dir)
+    }
+
+    /// Whether a Word or OpenDocument file has pictures: macOS reads only its text
+    func holdsPictures(_ file: URL) -> Bool {
+        guard let folder = ["docx": "word/media/", "odt": "Pictures/"][Kinds.norm(file)] else { return false }
+        return capture(Self.tar, ["-tf", file.path]).split(separator: "\n").contains { $0.hasPrefix(folder) && !$0.hasSuffix("/") }
     }
 
     /// A .pages document as HTML, read by libetonyek (for Macs without Pages)
@@ -2009,7 +2566,7 @@ final class Converter {
         try html.write(to: out, atomically: false, encoding: .utf8)
     }
 
-    private func documentFrom(_ file: URL, _ op: String, named name: String, in dir: URL) throws {
+    private func documentFrom(_ file: URL, _ op: String, from input: URL, named name: String, in dir: URL) throws {
         // E-book to PDF: each chapter starts on a new page
         if op == "pdf", Kinds.book.contains(Kinds.norm(file)) {
             let (chapters, cover) = try readBook(file)
@@ -2036,6 +2593,11 @@ final class Converter {
         }
         let doc = try readDocument(file)
         let range = NSRange(location: 0, length: doc.length)
+        if op == "txt" || op == "md" {
+            leavesOut.insert(input)
+        } else if holdsPictures(file) || (["docx", "odt", "rtf", "html", "epub"].contains(op) && doc.containsAttachments(in: range)) {
+            salvaged.append(L("„\(input.lastPathComponent)“: Die Bilder wurden nicht übernommen.", "“\(input.lastPathComponent)”: the pictures were not carried over."))
+        }
         try produce(dir, name, op) { out in
             switch op {
             case "pdf": try onMain { try printPDF(doc, to: out) }
@@ -2120,7 +2682,7 @@ final class Converter {
         try run("ditto", ["-x", "-k", file.path, tmp.path])
         // encryption.xml with anything other than font obfuscation means DRM
         let fontOnly: Set<String> = ["http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"]
-        if let enc = try? XMLDocument(contentsOf: tmp.appendingPathComponent("META-INF/encryption.xml"), options: []),
+        if let enc = try? XMLDocument(contentsOf: tmp.appendingPathComponent("META-INF/encryption.xml"), options: .nodeLoadExternalEntitiesNever),
            let algs = try? enc.nodes(forXPath: "//*[local-name()='EncryptionMethod']/@Algorithm"),
            algs.contains(where: { !fontOnly.contains($0.stringValue ?? "") }) {
             throw Fail(L("Das E-Book ist kopiergeschützt (DRM) und lässt sich nicht umwandeln.", "The e-book is copy protected (DRM) and can’t be converted."))
@@ -2128,9 +2690,13 @@ final class Converter {
         func values(_ doc: XMLDocument, _ path: String) -> [String] {
             ((try? doc.nodes(forXPath: path)) ?? []).compactMap { $0.stringValue }
         }
-        guard let container = try? XMLDocument(contentsOf: tmp.appendingPathComponent("META-INF/container.xml"), options: []),
+        guard let container = try? XMLDocument(contentsOf: tmp.appendingPathComponent("META-INF/container.xml"), options: .nodeLoadExternalEntitiesNever),
               let opfPath = values(container, "//*[local-name()='rootfile']/@full-path").first,
-              let opf = try? XMLDocument(contentsOf: tmp.appendingPathComponent(opfPath), options: []) else { throw fail }
+              let opf = try? XMLDocument(contentsOf: tmp.appendingPathComponent(opfPath), options: .nodeLoadExternalEntitiesNever) else { throw fail }
+        // a made-up book must not reach files outside its own folder
+        let root = tmp.resolvingSymlinksInPath().path + "/"
+        func inside(_ url: URL) -> Bool { url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(root) }
+        guard inside(tmp.appendingPathComponent(opfPath)) else { throw fail }
         let base = tmp.appendingPathComponent(opfPath).deletingLastPathComponent()
         var hrefs: [String: String] = [:]
         var cover: URL?
@@ -2151,7 +2717,8 @@ final class Converter {
         for id in order {
             guard let href = hrefs[id], let path = href.components(separatedBy: "#").first?.removingPercentEncoding else { continue }
             let url = base.appendingPathComponent(path)
-            guard fm.fileExists(atPath: url.path) else { continue }
+            guard fm.fileExists(atPath: url.path), inside(url) else { continue }
+            Self.spellOutEmptyTags(url)
             let read = try onMain {
                 try NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.html,
                                                            .characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil)
@@ -2166,8 +2733,17 @@ final class Converter {
             }
         }
         if chapters.isEmpty { throw fail }
-        if let c = cover, !fm.fileExists(atPath: c.path) { cover = nil }
+        if let c = cover, !fm.fileExists(atPath: c.path) || !inside(c) { cover = nil }
         return (chapters, cover)
+    }
+
+    /// Book pages are XHTML, where <title/> is complete. Read as HTML it stays open and swallows the text after it.
+    static func spellOutEmptyTags(_ page: URL) {
+        guard let text = try? String(contentsOf: page, encoding: .utf8), text.contains("/>"),
+              let tag = try? NSRegularExpression(pattern: #"<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\b)([A-Za-z][\w:.-]*+)((?:[^<>"'/]++|"[^"]*+"|'[^']*+'|/(?!>))*+)/>"#,
+                                                 options: .caseInsensitive) else { return }
+        let new = tag.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "<$1$2></$1>")
+        if new != text { try? new.write(to: page, atomically: false, encoding: .utf8) }
     }
 
     /// Simple EPUB 3 with the whole text as one chapter (images are not carried over)

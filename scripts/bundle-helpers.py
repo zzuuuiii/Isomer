@@ -2,6 +2,7 @@
 """Copies ffmpeg, ffprobe, gs, pngquant, cwebp and pages2html with their Homebrew libraries into <App>/Contents/Helpers,
 rewrites the library paths and signs everything locally. Afterwards the app no longer needs Homebrew."""
 import os, re, json, shutil, subprocess, sys, glob
+from concurrent.futures import ThreadPoolExecutor
 
 app = sys.argv[1]
 H = os.path.join(app, "Contents/Helpers")
@@ -92,6 +93,10 @@ for src in sources:
         i = parts.index("Cellar")
         formulas[parts[i + 1]] = "/".join(parts[:i + 3])
 rows = []
+# asked for all packages at once: every call of brew takes seconds
+info = {j["name"]: j for j in json.loads(subprocess.run(["brew", "info", "--json=v2", *formulas], capture_output=True, text=True, check=True).stdout)["formulae"]}
+with ThreadPoolExecutor(8) as pool:
+    recipes = dict(zip(formulas, pool.map(lambda f: formula_rb(f, info[f]), formulas)))
 for f, d in sorted(formulas.items()):
     files = [x for x in os.listdir(d) if any(k in x.lower() for k in ("licen", "copying", "notice", "copyright"))]
     # some packages (leptonica) only have the license in their README
@@ -101,13 +106,13 @@ for f, d in sorted(formulas.items()):
     os.makedirs(os.path.join(LIC, f), exist_ok=True)
     for x in files:
         shutil.copy2(os.path.join(d, x), os.path.join(LIC, f, x))
-    j = json.loads(subprocess.run(["brew", "info", "--json=v2", f], capture_output=True, text=True).stdout)["formulae"][0]
+    j = info[f]
     url = source_url(j["urls"]["stable"])
     installed = os.path.basename(d).split("_")[0]
     stable = j["versions"]["stable"]
     if stable != installed:   # source for the bundled version (also in tags without dots, like gs10081)
         url = url.replace(stable, installed).replace(stable.replace(".", ""), installed.replace(".", ""))
-    also = re.findall(r'resource "[^"]+" do\s*\n\s*url "([^"]+)"', formula_rb(f, j))
+    also = re.findall(r'resource "[^"]+" do\s*\n\s*url "([^"]+)"', recipes[f])
     rows.append((f, os.path.basename(d), j.get("license") or "?", j.get("homepage") or "", url, also))
 with open(os.path.join(LIC, "Overview.txt"), "w") as out:
     out.write("Isomer is free software under the GPL-3.0 (LICENSE in this folder), source: https://github.com/zzuuuiii/isomer\n\n")
@@ -129,8 +134,10 @@ print(f"Licenses: {len(rows)} packages")
 bad = [(f, r) for f in glob.glob(BIN + "/*") + glob.glob(LIB + "/*") for r in refs(f) if "/opt/homebrew" in r or r.startswith("@rpath")]
 if bad:
     print("Remaining Homebrew references:", bad[:5]); sys.exit(1)
-for f in glob.glob(LIB + "/*") + glob.glob(BIN + "/*"):
+def finish(f):
     # without local symbols (debugging only), then signed again
     subprocess.run(["strip", "-x", f], check=True, capture_output=True)
     subprocess.run(["codesign", "-f", "-s", "-", f], check=True, capture_output=True)
+with ThreadPoolExecutor(8) as pool:
+    list(pool.map(finish, glob.glob(LIB + "/*") + glob.glob(BIN + "/*")))
 print(f"Helpers: {len(TOOLS)} programs, {len(copied)} libraries")

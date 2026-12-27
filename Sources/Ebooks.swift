@@ -49,7 +49,7 @@ extension Converter {
     func readFB2(_ file: URL) throws -> (chapters: [NSAttributedString], cover: URL?) {
         let fail = Fail(Converter.cantRead)
         // many FB2 files are not quite valid XML: if strict reading fails, repair it
-        guard let doc = (try? XMLDocument(contentsOf: file, options: [])) ?? (try? XMLDocument(contentsOf: file, options: [.documentTidyXML])),
+        guard let doc = (try? XMLDocument(contentsOf: file, options: .nodeLoadExternalEntitiesNever)) ?? (try? XMLDocument(contentsOf: file, options: [.documentTidyXML, .nodeLoadExternalEntitiesNever])),
               let root = doc.rootElement() else { throw fail }
         func children(_ e: XMLNode?, _ name: String) -> [XMLElement] {
             (e?.children ?? []).compactMap { $0 as? XMLElement }.filter { $0.localName == name }

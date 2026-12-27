@@ -329,6 +329,8 @@ final class ProgressPanel: NSObject, NSWindowDelegate {
         guard let progressPage, page === progressPage, messageClose == nil, questionDone == nil, isVisible else { return }
         progressPage.done()
         showsDone = true
+        NSAccessibility.post(element: window, notification: .announcementRequested,
+                             userInfo: [.announcement: L("Fertig", "Done"), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
 
     /// Hide, but keep visible for at least about a second (otherwise it looks like flicker)

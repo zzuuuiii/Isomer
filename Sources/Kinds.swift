@@ -71,10 +71,33 @@ enum Kinds {
         return true
     }
 
+    private static let lookQueue = DispatchQueue(label: "isomer.look", qos: .userInitiated)
+
+    /// prefetch() off the main thread, folders included; `then` follows on the main thread, at once when nothing
+    /// has to be opened. One selection at a time, so quick changes don't pile up processes.
+    static func lookAhead(_ urls: [URL], limit: Int = 100, then: @escaping () -> Void) {
+        let all = expand(urls)
+        let videos = all.filter { video.contains(norm($0)) }
+        lookLock.lock()
+        let new = videos.count <= limit && videos.contains { looked[key($0)] == nil }
+        lookLock.unlock()
+        guard new else { return then() }
+        lookQueue.async {
+            prefetch(all, limit: limit)
+            DispatchQueue.main.async(execute: then)
+        }
+    }
+
+    private static func key(_ url: URL) -> String {
+        // a new URL, so the date isn't the one remembered by the old one
+        let fresh = URL(fileURLWithPath: url.path)
+        let date = (try? fresh.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(date)"
+    }
+
     /// A video file with sound but no picture; a cover image doesn't count as a picture
     static func soundOnly(_ url: URL) -> Bool {
-        let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
-        let key = "\(url.path)|\(date)"
+        let key = key(url)
         lookLock.lock(); let known = looked[key]; lookLock.unlock()
         if let known { return known }
         let found = streams(url)

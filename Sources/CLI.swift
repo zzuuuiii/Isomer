@@ -143,6 +143,7 @@ enum CLI {
         }
         func grouped(_ urls: [URL], _ action: (FileKind, String) -> String?, format: String? = nil) throws -> [(String, [URL])] {
             var groups: [(String, [URL])] = []
+            Kinds.prefetch(urls)   // looks into the videos at the same time instead of one after the other
             for u in urls {
                 // a folder: the converter takes the files inside that fit; here the kind most of them have decides
                 let kind = Kinds.kind(u) == .folder ? folderKind(u) { action($0, "") != nil } : Kinds.kind(u)

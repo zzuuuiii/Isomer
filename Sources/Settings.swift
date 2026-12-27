@@ -66,10 +66,15 @@ enum Updater {
     private static var running = false
     /// a manual check asked while an automatic one was already running still gets an answer
     private static var answer = false
+    /// a download someone asked for: "Cancel" stops it, a quiet one goes on
+    private static var asked: URLSessionDownloadTask?
+    private static var stopped = false
     /// found while a window was open or something was converting: offered once Isomer is idle (only where it can't install itself)
     private static var waiting: (version: String, url: URL?)?
     /// set by the app: nothing open or running that an alert would get in the way of
     static var idle: () -> Bool = { true }
+    /// set by the app: something is converting, a restart would stop it
+    static var working: () -> Bool = { false }
     /// called when a download has finished or failed, so the app can quit if nothing else is open
     static var settled: () -> Void = {}
     /// a version is downloading: the app shouldn't quit yet
@@ -108,7 +113,7 @@ enum Updater {
     }
 
     /// What to show in the app window; set by the app
-    enum Notice { case checking, downloading(String), upToDate, failed(String, String), ready(String), manual(String, URL?, skippable: Bool) }
+    enum Notice { case checking, downloading(String), upToDate, failed(String, String), ready(String), restarting, manual(String, URL?, skippable: Bool) }
     static var present: (Notice) -> Void = { _ in }
 
     static func check(manual: Bool) {
@@ -117,7 +122,7 @@ enum Updater {
         running = true
         var req = URLRequest(url: isBeta ? all : latest, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: req) { data, response, _ in
+        Net.session.dataTask(with: req) { data, response, _ in
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
             let json = (parsed as? [String: Any]) ?? ((parsed as? [[String: Any]]) ?? [])
                 .filter { $0["draft"] as? Bool != true }
@@ -157,15 +162,23 @@ enum Updater {
                     return
                 }
                 if manual { present(.downloading(version)) }
-                download(dmg, version: version, digest: digest) { error in
+                stopped = false
+                let task = download(dmg, version: version, digest: digest) { error in
                     // also after a failed download, so it isn't fetched again on every window open (next try tomorrow)
                     UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheck)
                     // "Check for Updates" may have been clicked while this download ran quietly
-                    let asked = manual || answer
+                    let wanted = answer
+                    asked = nil
                     finish()
-                    guard asked else { return }
+                    guard wanted else {
+                        // cancelled when it was already here: not installed behind the user's back
+                        // (after a cancelled download an older one may still be waiting there)
+                        if stopped, error == nil { try? FileManager.default.removeItem(at: stage) }
+                        return
+                    }
                     if let error { present(.failed(L("Update nicht geladen", "Couldn’t download the update"), error)) } else { present(.ready(version)) }
                 }
+                if manual { asked = task }
             }
         }.resume()
     }
@@ -177,14 +190,16 @@ enum Updater {
     }
 
     /// Downloads the disk image, checks it, and copies the app out of it into `stage`. `done` gets an error text or nil, on the main thread.
-    private static func download(_ url: URL, version: String, digest: String?, done: @escaping (String?) -> Void) {
-        URLSession.shared.downloadTask(with: URLRequest(url: url, timeoutInterval: 60)) { file, response, _ in
+    private static func download(_ url: URL, version: String, digest: String?, done: @escaping (String?) -> Void) -> URLSessionDownloadTask {
+        let task = Net.session.downloadTask(with: URLRequest(url: url, timeoutInterval: 60)) { file, response, _ in
             var error: String? = L("Der Download ist abgebrochen.", "The download stopped.")
             if let file, (response as? HTTPURLResponse)?.statusCode == 200 {
                 error = unpack(file, version: version, digest: digest)
             }
             DispatchQueue.main.async { done(error) }
-        }.resume()
+        }
+        task.resume()
+        return task
     }
 
     /// Runs off the main thread. nil when the new app waits in `stage`.
@@ -288,12 +303,26 @@ enum Updater {
     }
 
     static var relaunchAfterQuit = false
+    /// "Restart Now" was chosen while something was converting
+    private(set) static var restartWaits = false
 
-    /// "Cancel" while searching: the answer isn't shown anymore
-    static func dismiss() { answer = false }
+    /// The answer isn't wanted anymore: "Cancel" while searching, the window closed, other files dropped
+    static func dismiss() {
+        answer = false
+        restartWaits = false
+    }
+
+    /// "Cancel" while downloading
+    static func stopDownload() {
+        dismiss()
+        stopped = asked != nil
+        asked?.cancel()
+    }
 
     /// "Restart Now" on the ready page
     static func restartNow() {
+        restartWaits = working()
+        if restartWaits { return present(.restarting) }
         relaunchAfterQuit = true
         NSApp.terminate(nil)
     }

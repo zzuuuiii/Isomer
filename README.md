@@ -76,8 +76,15 @@ isomer convert mp4 clip.mov
 
 Isomer converts everything on your Mac, works offline and has no account. It only goes online to check GitHub for updates, or to fetch a picture you drag out of the browser.
 
+## Building
+
+```sh
+./build.sh                # build and install into /Applications
+./build.sh --no-install   # build only, also creates Isomer.dmg
+```
+
+Needs Xcode 26 or later and Homebrew with `ffmpeg`, `ghostscript`, `pngquant`, `webp` and `libetonyek`. Releases are built on GitHub (`.github/workflows/release.yml`).
+
 ## License
 
 GPL-3.0. Isomer bundles [FFmpeg](https://ffmpeg.org) (GPL), [Ghostscript](https://ghostscript.com) (AGPL), [pngquant](https://pngquant.org) (GPL), [libwebp](https://chromium.googlesource.com/webm/libwebp) (BSD) and [libetonyek](https://wiki.documentfoundation.org/DLP/Libraries/libetonyek) (MPL). Their license texts are in the app under `Contents/Resources/Licenses`, their source code is attached to every release as `Isomer-Source.zip`.
-
-To build it yourself, run `./build.sh` (needs Xcode and Homebrew with `ffmpeg`, `ghostscript`, `pngquant`, `webp` and `libetonyek`).

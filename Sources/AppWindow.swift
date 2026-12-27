@@ -185,6 +185,29 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     /// New selection: options for it. `message`: why the last try didn't work, shown in the page
     func open(_ dropped: [URL], message: (title: String, text: String, warning: Bool)? = nil) {
         guard page != .working, !dropped.isEmpty else { return }
+        // Videos are looked into first, in the background. Files still waiting for that stay part of the selection;
+        // only the latest look opens it.
+        let dropped = looking + dropped
+        stopLooking()
+        looking = dropped
+        let this = look
+        Kinds.lookAhead(dropped) { [weak self] in
+            guard let self, self.look == this else { return }
+            self.looking = []
+            self.offer(dropped, message: message)
+        }
+    }
+
+    private var looking: [URL] = []
+    private var look = 0
+    /// The selection still being looked into is no longer wanted
+    private func stopLooking() {
+        look += 1
+        looking = []
+    }
+
+    private func offer(_ dropped: [URL], message: (title: String, text: String, warning: Bool)?) {
+        guard page != .working else { return }
         var seen = Set<URL>()
         var files = dropped.filter { seen.insert($0).inserted }
         // more files while the options are showing: added to the selection
@@ -229,6 +252,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
     }
 
     func reset() {
+        stopLooking()
         noticeReturn = nil
         dialog?.discard()
         dialog = nil
@@ -240,6 +264,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     /// Progress appears only if converting takes a moment, so quick jobs go straight to the result
     func started(_ job: Job, title: String) {
+        stopLooking()
         page = .working
         lastProgress = nil
         running = (job.files, title)
@@ -364,6 +389,7 @@ final class AppWindow: NSObject, NSWindowDelegate, NSMenuItemValidation {
         if page == .notice { Updater.dismiss() }
         pendingAnswer?(nil)
         dialog?.discard()
+        stopLooking()
         onClose()
     }
 }
@@ -479,7 +505,7 @@ enum Incoming {
     }
 
     private static func download(_ url: URL, to dir: URL, then: @escaping ([URL]) -> Void) {
-        URLSession.shared.downloadTask(with: URLRequest(url: url, timeoutInterval: 30)) { tmp, response, _ in
+        Net.session.downloadTask(with: URLRequest(url: url, timeoutInterval: 30)) { tmp, response, _ in
             var result: [URL] = []
             if let tmp, (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true {
                 var name = response?.suggestedFilename ?? url.lastPathComponent

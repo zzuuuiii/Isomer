@@ -196,6 +196,17 @@ enum IntentRunner {
     /// An action has come in since launch, so the empty window isn't opened as a fallback
     nonisolated(unsafe) static var used = false
 
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var converters: [Converter] = []
+
+    /// Isomer is quitting: the helper programs of running actions too
+    static func shutdown() {
+        lock.lock()
+        let all = converters
+        lock.unlock()
+        all.forEach { $0.shutdown() }
+    }
+
     /// Converts the files and returns the new ones. `plan` turns the files into (action, files) pairs for the converter.
     static func run(_ files: [IntentFile], password: String? = nil,
                     plan: @escaping ([URL]) throws -> [(String, [URL])]) async throws -> [IntentFile] {
@@ -237,14 +248,18 @@ enum IntentRunner {
         let made: [URL] = try await withCheckedThrowingContinuation { c in
             DispatchQueue.global(qos: .userInitiated).async {
                 let converter = Converter()
+                lock.lock(); converters.append(converter); lock.unlock()
+                defer { lock.lock(); converters.removeAll { $0 === converter }; lock.unlock() }
                 converter.askPassword = { _, _ in password }
                 var outputs: [URL] = []
-                var problems: [String] = []
+                var problems: [String] = [], hints: [String] = []
                 var locked = false
                 // every group runs; what worked is handed back even if some files failed
                 for (action, group) in jobs {
                     do {
                         try converter.perform(action, group)
+                    } catch let n as Note {
+                        hints.append(n.text)
                     } catch {
                         problems.append(error.localizedDescription)
                     }
@@ -260,14 +275,24 @@ enum IntentRunner {
                     problems.append(L("Eine PDF ist mit einem Passwort geschützt. Die Dateien danach wurden nicht umgewandelt.",
                                       "A PDF is protected with a password. The files after it were not converted."))
                 }
-                if files.isEmpty, !problems.isEmpty {
-                    c.resume(throwing: IntentFailure(problems.joined(separator: "\n")))
+                let said = (problems + hints).joined(separator: "\n")
+                if files.isEmpty, !said.isEmpty {
+                    c.resume(throwing: IntentFailure(said))
                 } else {
+                    // Shortcuts goes on with what worked and has no place for the rest
+                    if !said.isEmpty { notify(jobs.first?.0 ?? "", said, isError: !problems.isEmpty, files) }
                     c.resume(returning: files)
                 }
             }
         }
         return made.map { IntentFile(fileURL: $0, filename: $0.lastPathComponent) }
+    }
+
+    private static func notify(_ action: String, _ text: String, isError: Bool, _ files: [URL]) {
+        DispatchQueue.main.async {
+            guard AppDelegate.canNotify else { return }
+            AppDelegate.notify(Converter.outcomeTitle(action, isError: isError, someDone: true), text, files: files, sound: isError)
+        }
     }
 
     /// Groups the files by the action each one needs; a file nothing fits stops the whole run with a clear message

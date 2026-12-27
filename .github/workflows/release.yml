@@ -1,6 +1,7 @@
 # Builds Isomer with the current converters (FFmpeg, Ghostscript, pngquant, libwebp, libetonyek), tests it and publishes a release.
-# - On the 1st of each month: only if a converter has a new version. The release is then "<version>.<n>".
-# - By hand (Actions > Release > Run workflow): builds the version in App/Info.plist; publishes if "publish" is ticked.
+# - On the 1st of each month: only if a converter has a new version. The release is then "<version>.<n>", made from
+#   the code of the last release: changes on main that aren't released yet stay out.
+# - By hand (Actions > Release > Run workflow): builds the version in Resources/Info.plist; publishes if "publish" is ticked.
 #   With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch (e.g. beta), which
 #   the app only offers to people already running a beta. Final releases stay "latest".
 # Runs on macOS 15, so the bundled converters work on macOS 15 and later.
@@ -39,6 +40,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Code of the last release
+        if: github.event_name == 'schedule'
+        run: |
+          TAG=$(gh release view --json tagName --jq .tagName)
+          git fetch -q --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout -q "$TAG"
+
+      - name: Only from main
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.beta && github.ref != 'refs/heads/main'
+        run: echo "Final releases are only made from main"; exit 1
+
       - name: Build folder
         run: echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
 
@@ -49,7 +61,9 @@ jobs:
         run: brew update --quiet && brew install ffmpeg ghostscript pngquant webp libetonyek
 
       - name: Build
-        run: ./build.sh --no-install
+        run: |
+          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" Resources/Info.plist
+          ./build.sh --no-install
 
       - name: Version and notes
         id: plan
@@ -60,7 +74,7 @@ jobs:
           text = open(os.path.join(app, "Contents/Resources/Licenses/Overview.txt")).read()
           now = dict(re.findall(r"^(\S+) (\S+)\n  License:", text, re.M))
           open("Converters.txt", "w").write("".join(f"{k} {v}\n" for k, v in sorted(now.items())))
-          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "App/Info.plist"],
+          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "Resources/Info.plist"],
                                 capture_output=True, text=True).stdout.strip()
           num = lambda v: [int(x) for x in v.split(".")]
           r = subprocess.run(["gh", "release", "view", "--json", "tagName"], capture_output=True, text=True)
@@ -91,16 +105,15 @@ jobs:
               notes = "Beta: for trying out, may still have bugs. Betas update to the next beta and then to the final version.\n\n" + notes
           notes += "\n\nFirst launch: System Settings → Privacy & Security → Open Anyway. Coming from 1.8 or older, replace the app in Applications once, from then on Isomer updates itself."
           with open(os.environ["GITHUB_OUTPUT"], "a") as o:
-              o.write(f"version={version}\ngo={'true' if go else 'false'}\n")
+              o.write(f"version={version}\ngo={'true' if go else 'false'}\nagain={'true' if go and version != base else 'false'}\n")
           open("notes.md", "w").write(notes)
           print("version", version, "release", go, "changed", changed)
           PY
 
-      - name: Build this version
-        if: steps.plan.outputs.go == 'true'
+      - name: Build with the new version number
+        if: steps.plan.outputs.again == 'true'
         run: |
-          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" Resources/Info.plist
           ./build.sh --no-install
 
       - name: Test
@@ -108,6 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           APP="$BUILD_DIR/Isomer.app"; RUN="$APP/Contents/MacOS/Isomer"; FF="$APP/Contents/Helpers/bin/ffmpeg"
+          scripts/check.sh
           # the converters must run on macOS 15
           for f in "$APP"/Contents/Helpers/bin/* "$APP"/Contents/Helpers/lib/*; do
             os=$(otool -l "$f" | awk '/minos/ {print $2; exit}')
@@ -162,5 +176,5 @@ jobs:
         if: steps.plan.outputs.go == 'true' && env.PUBLISH == 'true'
         run: |
           gh release create "v${{ steps.plan.outputs.version }}" "$BUILD_DIR/Isomer.dmg" "$RUNNER_TEMP/Isomer-Source.zip" Converters.txt \
-            --title "Isomer ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$GITHUB_SHA" \
+            --title "Isomer ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$(git rev-parse HEAD)" \
             $([ "$BETA" = true ] && echo "--prerelease --latest=false")

@@ -1,2 +1,5 @@
-.DS_Store
+build.noindex/
+local.sh
+*.dmg
 __pycache__/
+.DS_Store

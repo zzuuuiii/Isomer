@@ -1,94 +1,100 @@
 #!/bin/zsh
-# Builds the app (self-contained, with bundled helper tools), signs it locally and installs it to /Applications.
-# ./build.sh               build + install
-# ./build.sh --no-install  build only (folder: $BUILD_DIR, default ~/Library/Caches/Isomer.noindex)
-# Every build also creates Isomer.dmg in the build folder.
+# Builds the app described in app.conf.
+#   ./build.sh                 build, install into /Applications and restart
+#   ./build.sh --no-install    build only (folder: $BUILD_DIR, default build.noindex)
+# Every build also creates the disk image in the build folder.
+#
+# Signing: SIGN_IDENTITY (certificate name or SHA-1) and optionally SIGN_KEYCHAIN pick the certificate, otherwise the
+# app is signed ad hoc. With a fixed certificate macOS keeps the app's permissions after a rebuild, and installed
+# copies can tell a real update. Locally these can be set in local.sh (not in the repository).
 set -euo pipefail
 cd "${0:A:h}"
-NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleName" App/Info.plist)
-B="${BUILD_DIR:-$HOME/Library/Caches/Isomer.noindex}"   # .noindex: keeps the build copy from being registered as a service
-APP="$B/$NAME.app"
-# the folder is emptied: never a folder that holds anything else
-case "${B:A}" in /|"$HOME"|"$HOME/Library"|"${0:A:h}"|"${PWD:A}") echo "BUILD_DIR must be a separate build folder: $B" >&2; exit 1 ;; esac
-rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-SOURCES=(Shared/Kinds.swift App/Convert.swift App/Ebooks.swift App/Markdown.swift App/Text.swift App/Settings.swift App/Dialog.swift App/AppWindow.swift
-         App/Progress.swift App/Password.swift App/Messages.swift App/AppDelegate.swift App/Intents.swift App/CLI.swift App/main.swift)
-# Siri tools need the macOS 27.3 SDK; with an older one the app is built without them and works the same
-autoload -U is-at-least
-NEWSDK=(); is-at-least 27.3 "$(xcrun --sdk macosx --show-sdk-version)" && NEWSDK=(-D SDK_27_3)
-# The actions for Shortcuts and Spotlight are described in Metadata.appintents, made from the compiler's constant values
-# (what Xcode does on its own). Whole-module, so there is a single constant-values file.
-echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery","ToolIntent"]' > "$B/protocols.json"
-swiftc -O -wmo -swift-version 5 -target arm64-apple-macos15.0 -module-name Isomer "${NEWSDK[@]}" "${SOURCES[@]}" -o "$APP/Contents/MacOS/$NAME" \
-  -emit-const-values-path "$B/$NAME.swiftconstvalues" -Xfrontend -const-gather-protocols-file -Xfrontend "$B/protocols.json"
-printf '%s\n' "${SOURCES[@]:a}" > "$B/sources.txt"
-echo "$B/$NAME.swiftconstvalues" > "$B/constvalues.txt"
-xcrun appintentsmetadataprocessor --toolchain-dir "${$(xcrun --find swiftc):h:h:h}" --module-name Isomer \
-  --sdk-root "$(xcrun --show-sdk-path)" --xcode-version "$(xcodebuild -version | awk '/Build version/ {print $3}')" \
-  --platform-family macOS --deployment-target 15.0 --bundle-identifier "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" App/Info.plist)" \
-  --target-triple arm64-apple-macos15.0 --binary-file "$APP/Contents/MacOS/$NAME" --output "$APP/Contents/Resources" \
-  --source-file-list "$B/sources.txt" --swift-const-vals-list "$B/constvalues.txt" \
-  --compile-time-extraction --deployment-aware-processing --force --quiet-warnings 2>&1 | grep -v "^20.. .*appintentsmetadataprocessor" || true
-[[ -f "$APP/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] || { echo "Metadata.appintents missing" >&2; exit 1; }
-cp App/Info.plist "$APP/Contents/Info.plist"
-cp -R App/de.lproj App/en.lproj "$APP/Contents/Resources/"   # German or English, following the system language
-# Icon with light and dark appearance (Icon Composer). Compiling it needs macOS 26 or later, so the compiled icon
-# is kept in App/Icon and used as it is on older systems (the release build runs on macOS 15).
-# Compiled under the app name: actool caches icons by name, otherwise another app's icon can end up in the bundle.
-if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
-  cp -R App/Symbol.icon "$B/$NAME.icon"
-  xcrun actool "$B/$NAME.icon" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 15.0 \
-    --app-icon "$NAME" --output-partial-info-plist "$B/icon.plist" >/dev/null
-  mkdir -p App/Icon
-  for f in Assets.car "$NAME.icns"; do cmp -s "$APP/Contents/Resources/$f" "App/Icon/$f" || cp "$APP/Contents/Resources/$f" "App/Icon/$f"; done
-else
-  cp App/Icon/Assets.car "App/Icon/$NAME.icns" "$APP/Contents/Resources/"
+# app.conf can change these
+ARCHS=(arm64 x86_64)     # processors
+SWIFT_FLAGS=() LINK=()   # for swiftc
+SIGN_FLAGS=()            # for codesign
+INTENTS=no               # yes: the app has actions for Shortcuts, Spotlight and Siri
+ZIP=no                   # yes: also create a ZIP (for an updater that uses it)
+OPEN=yes OPEN_ARGS=()    # start the app after installing it, and how
+after_compile() { :; }   # gets the path of the app, before it is signed
+after_install() { :; }
+source ./app.conf
+[[ -f local.sh ]] && source ./local.sh
+
+plist() { /usr/libexec/PlistBuddy -c "Print $1" Resources/Info.plist; }
+EXE=$(plist CFBundleExecutable) ID=$(plist CFBundleIdentifier) MINOS=$(plist LSMinimumSystemVersion)
+B="${BUILD_DIR:-$PWD/build.noindex}"; B="${B:A}"; APP="$B/$NAME.app"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# the folder is emptied: only one that an earlier build made
+if [[ -e "$B" && ! -f "$B/.build-folder" && -n "$(ls -A "$B")" ]]; then echo "BUILD_DIR holds something else: $B" >&2; exit 1; fi
+rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"; touch "$B/.build-folder"
+
+# Resources: everything in the folder, except the sources of the icon and Info.plist
+cp Resources/Info.plist "$APP/Contents/"
+for f in Resources/*(N); do
+  [[ -d "$f" && -z "$(ls -A "$f")" ]] && continue
+  case "${f:t}" in Info.plist|Symbol.icon|Icon) ;; *) cp -R "$f" "$APP/Contents/Resources/" ;; esac
+done
+# Icon with light and dark appearance (Icon Composer): compiled beforehand with scripts/icon.sh, or right here
+if [[ -d Resources/Icon ]]; then cp Resources/Icon/* "$APP/Contents/Resources/"
+else scripts/icon.sh "$APP/Contents/Resources"; fi
+
+# Actions for Shortcuts are described in Metadata.appintents, made from the compiler's constant values (what Xcode
+# does on its own). Whole-module, so there is a single constant-values file.
+if [[ $INTENTS == yes ]]; then
+  echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","IntentValueQuery","ToolIntent"]' > "$B/protocols.json"
+  SWIFT_FLAGS+=(-wmo -module-name "$NAME" -Xfrontend -const-gather-protocols-file -Xfrontend "$B/protocols.json")
 fi
-/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string $NAME" -c "Add :CFBundleIconName string $NAME" "$APP/Contents/Info.plist" >/dev/null
-python3 scripts/bundle-helpers.py "$APP"
-# `isomer` for the command line (scripts, AI agents): link it into a folder on the PATH
-cp App/isomer "$APP/Contents/Resources/isomer" && chmod +x "$APP/Contents/Resources/isomer"
-codesign -f -s - "$APP"
-echo "built: $APP ($(du -sh "$APP" | cut -f1))"
+SOURCES=(Sources/**/*.swift)
+for arch in $ARCHS; do
+  C=(); [[ $INTENTS == yes ]] && C=(-emit-const-values-path "$B/$arch.swiftconstvalues")
+  swiftc -O -target $arch-apple-macos$MINOS $SWIFT_FLAGS $C $SOURCES $LINK -o "$B/$EXE-$arch" &
+done
+wait
+for arch in $ARCHS; do [[ -f "$B/$EXE-$arch" ]] || { echo "compiling for $arch failed" >&2; exit 1; }; done
+lipo -create "$B/$EXE-"${^ARCHS} -output "$APP/Contents/MacOS/$EXE"
+if [[ $INTENTS == yes ]]; then
+  print -l ${SOURCES:a} > "$B/sources.txt"
+  echo "$B/$ARCHS[1].swiftconstvalues" > "$B/constvalues.txt"
+  xcrun appintentsmetadataprocessor --toolchain-dir "${$(xcrun --find swiftc):h:h:h}" --module-name "$NAME" \
+    --sdk-root "$(xcrun --show-sdk-path)" --xcode-version "$(xcodebuild -version | awk '/Build version/ {print $3}')" \
+    --platform-family macOS --deployment-target $MINOS --bundle-identifier "$ID" \
+    --target-triple $ARCHS[1]-apple-macos$MINOS --binary-file "$APP/Contents/MacOS/$EXE" --output "$APP/Contents/Resources" \
+    --source-file-list "$B/sources.txt" --swift-const-vals-list "$B/constvalues.txt" \
+    --compile-time-extraction --deployment-aware-processing --force --quiet-warnings 2>&1 | grep -v "^20.. .*appintentsmetadataprocessor" || true
+  [[ -f "$APP/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] || { echo "Metadata.appintents missing" >&2; exit 1; }
+fi
+after_compile "$APP"
 
-# DMG: app, arrow to /Applications and a note about the first launch (layout in dmg/)
+K=(); [[ -n ${SIGN_KEYCHAIN:-} ]] && K=(--keychain "$SIGN_KEYCHAIN")
+codesign --force $SIGN_FLAGS -s "${SIGN_IDENTITY:--}" $K "$APP"
+codesign --verify --strict "$APP"
+echo "built: $APP"
+[[ $ZIP == yes ]] && ditto -c -k --keepParent "$APP" "$B/$NAME.zip"
+
+# Disk image: app, arrow to /Applications and a note about the first launch (layout in dmg/)
 DMGBUILD=$(command -v dmgbuild || true)
-[[ -z $DMGBUILD ]] && python3 -m venv "$B/venv" >/dev/null && "$B/venv/bin/pip" install -q dmgbuild && DMGBUILD="$B/venv/bin/dmgbuild"
-if [[ -n ${DMGBUILD:-} ]]; then
-  "$DMGBUILD" -s dmg/settings.py -D app="$APP" "$NAME" "$B/$NAME.dmg" >/dev/null
-else
-  D="$B/dmg"; mkdir -p "$D"; cp -R "$APP" "$D/"; ln -s /Applications "$D/Applications"
-  hdiutil create -quiet -volname "$NAME" -srcfolder "$D" -fs APFS -format ULFO -ov "$B/$NAME.dmg"
-  rm -rf "$D"
+if [[ -z $DMGBUILD ]]; then
+  python3 -m venv "$B/venv" && "$B/venv/bin/pip" install -q dmgbuild==1.6.5
+  DMGBUILD="$B/venv/bin/dmgbuild"
 fi
-echo "DMG: $B/$NAME.dmg ($(du -h "$B/$NAME.dmg" | cut -f1))"
-# the build copy must not show up as a second "Convert" in Finder
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$APP" 2>/dev/null || true
+"$DMGBUILD" -s dmg/settings.py -D app="$APP" "$NAME" "$B/$NAME.dmg" >/dev/null
+echo "disk image: $B/$NAME.dmg"
+# The build copy must not show up as a second app under "Open With", in Shortcuts or in the Services menu
+$LSREGISTER -u "$APP" 2>/dev/null || true
 [[ "${1:-}" == --no-install ]] && exit 0
 
-pkill -x "$NAME" 2>/dev/null || true
-if [[ -d "/Applications/$NAME.app" ]]; then
-  # keep the old version (not deleted); .noindex stops Spotlight from registering it as a second service
-  A="${OLD_DIR:-$HOME/Library/Caches/$NAME old versions.noindex}"; mkdir -p "$A"
-  OLD="$A/$NAME-$(date +%H%M%S).app"
-  mv "/Applications/$NAME.app" "$OLD"
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$OLD" 2>/dev/null || true
-  # only the three newest are kept; older ones go to the Trash (unregistered first, or "Convert" shows up once per copy)
-  # An app moved to the Trash makes macOS register every app lying there again, so each goes inside a .noindex folder first
-  for X in "$A"/*.app(Nom[4,-1]); do
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$X" 2>/dev/null || true
-    W="$A/${X:t:r}.noindex"; mkdir -p "$W" && mv "$X" "$W/" && trash "$W" 2>/dev/null || true
-  done
+# Replace instead of overwriting in place (macOS kills a running app whose signature turns invalid)
+TO="/Applications/$NAME.app"
+pkill -x "$EXE" 2>/dev/null || true
+for _ in {1..50}; do pgrep -x "$EXE" >/dev/null || break; sleep 0.1; done
+rm -rf "$TO"; ditto "$APP" "$TO"
+$LSREGISTER -f "$TO"
+after_install "$TO"
+if [[ $OPEN == yes ]]; then
+  # Clean environment: "open" passes on the caller's, and tools that tidy up their own processes by
+  # environment variable (some terminals) would otherwise quit the app with them later
+  env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin open -g "$TO" ${OPEN_ARGS:+--args} $OPEN_ARGS
 fi
-cp -R "$APP" /Applications/
-LS=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-$LS -u "$APP" 2>/dev/null || true   # unregister the build copy, otherwise the menu item shows up twice
-$LS -f "/Applications/$NAME.app"
-# any other copy LaunchServices still knows (Trash, disk images, old builds) adds one more "Convert" to the menu
-$LS -dump | sed -n "s/^path: *\(.*\/${NAME}[^/]*\.app\) (0x[0-9a-f]*)\$/\1/p" | sort -u | while IFS= read -r X; do
-  [[ "$X" == "/Applications/$NAME.app" ]] || $LS -u "$X" 2>/dev/null || true
-done
-/System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
-/System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
-echo "installed: /Applications/$NAME.app"
+echo "installed: $TO"

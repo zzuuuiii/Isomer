@@ -115,6 +115,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         super.init()
         window = host
         build()
+        readFacts()
     }
 
     // MARK: Layout
@@ -358,12 +359,13 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     func focus() { window.makeFirstResponder(mode == .pdf && id(main) == "pick" ? pages : nil) }
 
     /// Replaced by other options in the app window: no answer anymore
-    func discard() { answered = true }
+    func discard() { answered = true; stopReading() }
 
     /// Window closed while the options were showing
     func dismiss() {
         guard !answered else { return }
         answered = true
+        stopReading()
         done(nil)
     }
 
@@ -550,8 +552,51 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     private static let audioOnly = Set(Kinds.audioTargets)
 
     /// What is known about each file, for the sizes in the menus (empty for very many files)
-    private struct Facts { var ext = "", bytes = 0.0, w = 0.0, h = 0.0, seconds = 0.0 }
-    private lazy var facts: [Facts] = contents.count > 100 ? [] : contents.map { url in
+    private struct Facts: Sendable { var ext = "", bytes = 0.0, w = 0.0, h = 0.0, seconds = 0.0 }
+    /// Empty for very many files, and for videos until all of them are read: the menus then show no sizes yet
+    private var facts: [Facts] = []
+    private var found: [Int: Facts] = [:]
+    private var reading: [Operation] = []
+    /// shared by all windows, so never more than a few ffprobe processes run at once
+    private static let reader: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
+    /// Pictures only need their header, read at once; videos are read in the background, as ffprobe takes a while each
+    private func readFacts() {
+        guard contents.count <= 100 else { return }
+        if mode == .image { facts = contents.map(Self.facts(of:)); return update() }
+        guard mode == .video else { return }
+        reading = contents.enumerated().map { i, url in
+            BlockOperation { [weak self] in
+                let f = Self.facts(of: url)
+                // not while a menu is open (default run loop mode only), so its items don't change under the pointer
+                DispatchQueue.main.async {
+                    RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { self?.took(i, f) } }
+                }
+            }
+        }
+        Self.reader.addOperations(reading, waitUntilFinished: false)
+    }
+
+    /// One file read; with the last one the sizes are filled in, unless this window is already done with
+    private func took(_ i: Int, _ f: Facts) {
+        guard !answered, !fading else { return }
+        found[i] = f
+        guard found.count == contents.count else { return }
+        facts = contents.indices.compactMap { found[$0] }
+        update()
+    }
+
+    private func stopReading() {
+        reading.forEach { $0.cancel() }
+        reading = []
+    }
+
+    private nonisolated static func facts(of url: URL) -> Facts {
         var f = Facts(ext: Kinds.norm(url), bytes: Double(FileHeader.size(of: url)))
         switch Kinds.kind(url) {
         case .image:
@@ -561,14 +606,14 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
                 f.h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
             }
         case .video, .audio:
-            (f.seconds, f.w, f.h) = Self.media(url)
+            (f.seconds, f.w, f.h) = media(url)
         default: break
         }
         return f
     }
 
     /// Duration and picture size; zero for files AVFoundation can't read (MKV, WebM, ...)
-    private static func media(_ url: URL) -> (Double, Double, Double) {
+    private nonisolated static func media(_ url: URL) -> (Double, Double, Double) {
         final class Box: @unchecked Sendable { var v = (0.0, 0.0, 0.0) }
         let box = Box(), done = DispatchSemaphore(value: 0)
         let asset = AVURLAsset(url: url)
@@ -588,7 +633,7 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     /// MKV, WebM, AVI and others AVFoundation can't open: asked from the bundled ffprobe
-    private static func probe(_ url: URL) -> (Double, Double, Double) {
+    private nonisolated static func probe(_ url: URL) -> (Double, Double, Double) {
         guard let tool = try? Converter.tool("ffprobe") else { return (0, 0, 0) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
@@ -841,7 +886,9 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
     }
 
     private func askWhereThenCommit() {
-        guard Settings.askWhere else { return commit() }
+        // the choice as it is now: sizes that arrive while the folder is picked don't change it
+        let chosen = action()
+        guard Settings.askWhere else { return commit(chosen) }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -852,15 +899,15 @@ final class ConvertDialog: NSObject, NSWindowDelegate {
         panel.beginSheetModal(for: window) { [weak self] r in
             guard let self, r == .OK, let dir = panel.url else { return }
             self.outputDir = dir
-            self.commit()
+            self.commit(chosen)
         }
     }
 
-    private func commit() {
+    private func commit(_ a: String) {
         guard !answered, !fading else { return }
         answered = true
+        stopReading()
         if Settings.rememberChoice { defaults.set(id(main), forKey: "letzte.\(mode.rawValue)") }
-        let a = action()
         done(a)
         // not taken over as the job's window (see `handOver`): gone
         if !adopted && !handedOver { fadeOut() }
@@ -994,7 +1041,7 @@ extension ConvertDialog: NSTextFieldDelegate {
 /// File preview with name and a gray line below, as at the top of the "Convert" window
 final class FileHeader: NSStackView {
     /// Bytes of a file, or of everything inside a folder
-    static func size(of url: URL) -> Int {
+    nonisolated static func size(of url: URL) -> Int {
         if (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
             // apps and other bundles: everything inside them
             var total = 0

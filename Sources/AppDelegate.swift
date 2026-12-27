@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-            s.setEventHandler { [weak self] in self?.converter.shutdown(); exit(1) }
+            s.setEventHandler { [weak self] in self?.converter.shutdown(); IntentRunner.shutdown(); exit(1) }
             s.resume()
             signals.append(s)
         }
@@ -67,10 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             enqueue(Job(action: args[i + 1], files: args[(i + 2)...].map { URL(fileURLWithPath: $0).absoluteURL }))
             return
         }
+        Net.removeOldFiles()
         Updater.present = { [weak self] n in self?.presentUpdate(n) }
         Updater.idle = { [unowned self] in
             dialogs.isEmpty && pending == 0 && !busy && queue.isEmpty && IntentRunner.active == 0 && ![.options, .working].contains(appWindow?.page)
         }
+        Updater.working = { [unowned self] in busy || !queue.isEmpty || IntentRunner.active > 0 }
         // also when only used through right-click: downloads quietly, Isomer stays until it's done
         Updater.settled = { [weak self] in
             guard let self, self.gotJob || self.appWindow == nil else { return }
@@ -92,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         converter.shutdown()
+        IntentRunner.shutdown()
         // a waiting update only if updates are switched on, or the user just chose "Restart Now"
         if !cli, Settings.checkUpdates || Updater.relaunchAfterQuit { Updater.installIfReady(relaunch: Updater.relaunchAfterQuit) }
         try? FileManager.default.removeItem(at: Incoming.folder)
@@ -165,10 +168,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         pending += 1
         loading.append(chosen)
         Thumbnail.prefetch(urls.count > 1 ? Array(sorted.prefix(3)) : urls, size: urls.count > 1 ? 34 : 44) { [weak self] in
-            guard let self else { return }
-            self.pending -= 1
-            if let i = self.loading.firstIndex(of: chosen) { self.loading.remove(at: i) }
-            self.openDialog(urls)
+            // videos are looked into first (sound only or not), in the background: the window depends on it
+            Kinds.lookAhead(urls) {
+                guard let self else { return }
+                self.pending -= 1
+                if let i = self.loading.firstIndex(of: chosen) { self.loading.remove(at: i) }
+                self.openDialog(urls)
+            }
         }
     }
 
@@ -278,7 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             mine(L("Speicherort jedes Mal fragen", "Ask Where to Save"), #selector(toggleSetting(_:)), tag: 3),
             mine(L("Originale in den Papierkorb legen", "Move Originals to Trash"), #selector(toggleSetting(_:)), tag: 6),
             mine(L("Updates automatisch installieren", "Install Updates Automatically"), #selector(toggleSetting(_:)), tag: 5),
-            mine(L("Kurzbefehl im Finder ändern …", "Change Finder Shortcut…"), #selector(openShortcutSettings(_:))),
+            mine(L("Kurzbefehl im Finder ändern", "Change Finder Shortcut"), #selector(openShortcutSettings(_:))),
             .separator(), services, .separator(),
             item(L("Isomer ausblenden", "Hide Isomer"), #selector(NSApplication.hide(_:)), "h"),
             item(L("Andere ausblenden", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -332,7 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                               choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])
         case .downloading(let new):
             page = NoticePage(title: name, subtitle: L("Version \(new) wird geladen …", "Downloading version \(new)…"), busy: true,
-                              choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])
+                              choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.stopDownload(); back() }])
         case .upToDate:
             page = NoticePage(title: name, subtitle: L("Das ist die neueste Version.", "This is the latest version."),
                               choices: [.init(title: "OK", isDefault: true, action: back)])
@@ -343,8 +349,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .ready(let new):
             page = NoticePage(title: L("Isomer \(new) ist bereit", "Isomer \(new) Is Ready"),
                               subtitle: L("Du hast \(v). Die neue Version startet beim nächsten Öffnen.", "You have \(v). The new version starts next time."),
-                              choices: [.init(title: L("Später", "Later"), isCancel: true, action: back),
+                              choices: [.init(title: L("Später", "Later"), isCancel: true) { Updater.dismiss(); back() },
                                         .init(title: L("Jetzt neu starten", "Restart Now"), isDefault: true) { Updater.restartNow() }])
+        case .restarting:
+            page = NoticePage(title: name, subtitle: L("Isomer startet neu, sobald die laufende Umwandlung fertig ist …", "Isomer restarts as soon as the current conversion is done…"), busy: true,
+                              choices: [.init(title: L("Abbrechen", "Cancel"), isDefault: true, isCancel: true) { Updater.dismiss(); back() }])
         case .manual(let new, let url, let skippable):
             var choices: [NoticePage.Choice] = []
             if skippable { choices.append(.init(title: L("Überspringen", "Skip"), onLeft: true) { Updater.skip(new); back() }) }
@@ -453,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         } else if progressPanel.isVisible {
             progressPanel.hide()
         }
-        let jobStart = Date()
+        converter.watchOriginals = Settings.trashOriginals && !cli
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             var message: (String, Bool)?   // text, is error
             do {
@@ -464,19 +473,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if !converter.cancelled { message = (error.localizedDescription, true) }
             }
             let outputs = converter.outputs
-            let converted = converter.converted
             let cancelled = converter.cancelled
+            // only when everything worked; not for "Choose pages", which leaves pages out
+            let untouched = cancelled || message != nil || job.action.hasPrefix("pdf.pick") ? [] : converter.untouched()
             DispatchQueue.main.async { [self] in
                 announce(job, outputs: outputs, message: message, cancelled: cancelled, took: Date().timeIntervalSince(started))
                 busy = false
                 current = nil
-                // only when everything worked; not for "Choose pages", which leaves pages out
-                if Settings.trashOriginals, !cli, !cancelled, message == nil, !job.action.hasPrefix("pdf.pick"), !converted.isEmpty {
-                    // not a file someone changed while it was being converted: the result wouldn't have those changes
-                    let unchanged = converted.filter { url in
-                        !outputs.contains(url) && ((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { $0 < jobStart } ?? false)
+                if Settings.trashOriginals, !cli {
+                    // a job still waiting needs its files
+                    let wanted = queue.flatMap(\.files).map(\.standardizedFileURL.path)
+                    let done = untouched.filter { url in
+                        let path = url.standardizedFileURL.path
+                        return !wanted.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
                     }
-                    NSWorkspace.shared.recycle(unchanged)
+                    if !done.isEmpty { NSWorkspace.shared.recycle(done) }
                 }
                 // Finder shows the new files right away instead of a moment later
                 Set(outputs.map { $0.deletingLastPathComponent().path }).forEach { NSWorkspace.shared.noteFileSystemChanged($0) }
@@ -495,12 +506,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// A Shortcuts or Spotlight action is done: quit like after a right-click, unless something else is open
     func intentFinished() {
         gotJob = true
-        if IntentRunner.active == 0, dialogs.isEmpty, pending == 0, !busy, queue.isEmpty, appWindow == nil { finish() }
+        if IntentRunner.active == 0, dialogs.isEmpty, pending == 0, !busy, queue.isEmpty, appWindow == nil || Updater.restartWaits { finish() }
     }
 
     func finish() {
         progressPanel.hide { [self] in
             if cli { exit(cliFailed ? 1 : 0) }
+            // "Restart Now" waited for the conversion
+            if Updater.restartWaits, dialogs.isEmpty, pending == 0 {
+                // a moment for what is still on its way: the answer to Shortcuts, the notification, originals to the Trash.
+                // If something new has started by then, its end leads here again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                    if Updater.restartWaits, dialogs.isEmpty, pending == 0, !busy, queue.isEmpty, IntentRunner.active == 0 { Updater.restartNow() }
+                }
+                return
+            }
             Updater.offerWaiting()
             quitTimer?.invalidate()
             quitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
@@ -669,16 +689,19 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     func announce(_ job: Job, outputs: [URL], message: (String, Bool)?, cancelled: Bool, took: TimeInterval) {
         guard !cli, Self.canNotify, !cancelled, took >= 5 else { return }
         let made = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
-        let n = UNMutableNotificationContent()
         if let (text, isError) = message {
-            n.title = Converter.outcomeTitle(job.action, isError: isError, someDone: !made.isEmpty)
-            n.body = text
+            Self.notify(Converter.outcomeTitle(job.action, isError: isError, someDone: !made.isEmpty), text, files: made)
         } else if !made.isEmpty {
-            n.title = L("Fertig", "Done")
-            n.body = fileTitle(made)
-        } else { return }
-        n.sound = .default
-        n.userInfo = ["files": made.map(\.path)]
+            Self.notify(L("Fertig", "Done"), fileTitle(made), files: made)
+        }
+    }
+
+    static func notify(_ title: String, _ text: String, files: [URL], sound: Bool = true) {
+        let n = UNMutableNotificationContent()
+        n.title = title
+        n.body = text
+        if sound { n.sound = .default }
+        n.userInfo = ["files": files.map(\.path)]
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
             guard ok else { return }
